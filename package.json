@@ -1,0 +1,45 @@
+{
+  "name": "opencode-solo-swarm",
+  "version": "1.0.0",
+  "description": "Dynamic ephemeral specialist subagents on a strict 1-at-a-time FIFO queue for OpenCode — swarm-grade focus on 1 local GPU or rate-limited APIs.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node --check src/index.js && npm test"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "ai-agents",
+    "subagents",
+    "orchestrator",
+    "swarm",
+    "single-gpu",
+    "local-llm",
+    "ollama",
+    "fifo-queue"
+  ],
+  "author": "Krupar",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/krupar101/opencode-solo-swarm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/krupar101/opencode-solo-swarm/issues"
+  },
+  "homepage": "https://github.com/krupar101/opencode-solo-swarm#readme"
+}
