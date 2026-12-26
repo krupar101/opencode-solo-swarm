@@ -1,4 +1,4 @@
-# opencode-solo-swarm (`/conduct`)
+# opencode-solo-swarm (`/soloswarm`)
 
 > **Swarm-grade multi-agent focus on a single GPU (or rate-limited API) — zero predefined agent files, zero parallel VRAM contention, 100% native OpenCode.**
 
@@ -16,7 +16,7 @@ Running big autonomous coding tasks with **local single-GPU models** (Ollama, ll
 **`opencode-solo-swarm` solves both by trading wall-clock time for clean context:**
 
 ```text
-User: /conduct <objective>
+User: /soloswarm <objective>
          │
          ▼
 ┌────────────────────────────┐
@@ -43,7 +43,7 @@ User: /conduct <objective>
 
 - **Zero predefined agent `.md` files:** The model invents whatever expert role fits the work (`physics-debugger`, `sql-migration-auditor`, `localization-editor`, `visual-qa-critic`, etc.). Unknown role names automatically resolve onto native `general` with an ephemeral `# Dynamic Specialist Persona` anchored across compactions.
 - **Strict 1-at-a-time FIFO mutex:** Emit 3–6 subagent calls in a single turn to build a wave queue; each runs solo on your GPU until completion before the next launches.
-- **Zero-touch on normal sessions:** Sessions where `/conduct` isn't active behave 100% identically to stock OpenCode.
+- **Zero-touch on normal sessions:** Sessions where `/soloswarm` isn't active behave 100% identically to stock OpenCode.
 - **Abort-safe & hot-reload safe:** Cancelling a turn interrupts the active child and cleanly releases the lock; `opencode reload` disposes immediately with zero hangs.
 - **Zero runtime dependencies:** Plain ESM JavaScript using OpenCode's official plugin APIs.
 
@@ -85,26 +85,26 @@ opencode reload
 Inside any OpenCode session:
 
 ```text
-/conduct <your objective>
+/soloswarm <your objective>
 ```
 
 For large multi-wave projects (OpenCode's built-in `/goal` objective is capped at 4,000 characters), put your detailed checklist in a markdown file (e.g., `docs/PLAN.md`) and run:
 
 ```text
-/conduct Execute docs/PLAN.md wave by wave, checking off completed items and committing after each verified wave.
+/soloswarm Execute docs/PLAN.md wave by wave, checking off completed items and committing after each verified wave.
 ```
 
 ### Subcommands
 
 | Command | Behavior |
 |---|---|
-| `/conduct <objective>` | Enables Solo-Swarm orchestrator mode and starts native `/goal` |
-| `/conduct status` | Shows active status, truncated objective, currently running GPU worker, and pending FIFO queue |
-| `/conduct pause` | Pauses the active `/goal` loop |
-| `/conduct resume` | Re-enables orchestrator mode and resumes `/goal` (also grants a fresh 50-round allowance) |
-| `/conduct on` | Enables dynamic specialist + FIFO queue mode without starting `/goal` |
-| `/conduct off` | Disables orchestrator mode for this session |
-| `/conduct clear` | Disables orchestrator mode and clears the active `/goal` |
+| `/soloswarm <objective>` | Enables Solo-Swarm orchestrator mode and starts native `/goal` |
+| `/soloswarm status` | Shows active status, truncated objective, currently running GPU worker, and pending FIFO queue |
+| `/soloswarm pause` | Pauses the active `/goal` loop |
+| `/soloswarm resume` | Re-enables orchestrator mode and resumes `/goal` (also grants a fresh 50-round allowance) |
+| `/soloswarm on` | Enables dynamic specialist + FIFO queue mode without starting `/goal` |
+| `/soloswarm off` | Disables orchestrator mode for this session |
+| `/soloswarm clear` | Disables orchestrator mode and clears the active `/goal` |
 
 ### Viewing Subagents in OpenCode TUI
 

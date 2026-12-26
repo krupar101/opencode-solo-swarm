@@ -187,7 +187,7 @@ test("createFifoQueue enforces strict 1-at-a-time ordering and supports abort", 
   assert.equal(q.isBusy(), false);
 });
 
-test("non-conducted sessions bypass FIFO queue and dynamic persona rewriting", async () => {
+test("non-soloswarm sessions bypass FIFO queue and dynamic persona rewriting", async () => {
   const host = createMockHost();
   const dispose = await plugin.setup(host.ctx);
 
@@ -204,12 +204,12 @@ test("non-conducted sessions bypass FIFO queue and dynamic persona rewriting", a
   await dispose();
 });
 
-test("/conduct launches native /goal, serializes dynamic specialists in FIFO order, and anchors personas", async () => {
+test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO order, and anchors personas", async () => {
   const host = createMockHost();
   const dispose = await plugin.setup(host.ctx);
 
-  const cmd = host.commands.get("conduct");
-  assert.ok(cmd, "expected /conduct command registered");
+  const cmd = host.commands.get("soloswarm");
+  assert.ok(cmd, "expected /soloswarm command registered");
 
   await cmd.execute({
     sessionID: "parent_1",
@@ -231,7 +231,7 @@ test("/conduct launches native /goal, serializes dynamic specialists in FIFO ord
   };
   await host.hooks.get("context")(parentCtxEvent);
   assert.ok(
-    parentCtxEvent.system.some((s) => s.text.includes("# Orchestrator Mode (/conduct")),
+    parentCtxEvent.system.some((s) => s.text.includes("# Orchestrator Mode (/soloswarm")),
   );
   assert.ok(
     parentCtxEvent.tools.subagent.description.includes("[SOLO-SWARM DYNAMIC SPECIALISTS"),
@@ -348,7 +348,7 @@ test("aborting an active specialist interrupts the child and cleanly releases th
   const dispose = await plugin.setup(host.ctx);
 
   await host.commands
-    .get("conduct")
+    .get("soloswarm")
     .execute({ sessionID: "p_abort", prompt: { text: "on" } });
 
   const subagent = host.tools.get("subagent");
@@ -379,11 +379,11 @@ test("aborting an active specialist interrupts the child and cleanly releases th
 
 test("command lifecycle (on/off/pause/resume/clear/status truncation) & instant dispose", async () => {
   const host = createMockHost();
-  const custom = createPlugin({ command: "soloswarm" });
+  const custom = createPlugin({ command: "conduct" });
   const dispose = await custom.setup(host.ctx);
 
-  const cmd = host.commands.get("soloswarm");
-  assert.ok(cmd, "expected custom /soloswarm command");
+  const cmd = host.commands.get("conduct");
+  assert.ok(cmd, "expected custom /conduct command");
 
   const longObj = "A".repeat(200);
   await cmd.execute({ sessionID: "s1", prompt: { text: longObj } });

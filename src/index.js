@@ -1,5 +1,5 @@
 const STORAGE_PREFIX = "solo-swarm:session:";
-const DEFAULT_COMMAND = "conduct";
+const DEFAULT_COMMAND = "soloswarm";
 
 function buildUsage(commandName) {
   return `Usage: /${commandName} <objective> | on | off | status | pause | resume | clear`;
@@ -376,7 +376,7 @@ export function createPlugin(pluginOptions = {}) {
         }
       });
 
-      // 3. Register native /conduct slash command (or custom options.command)
+      // 3. Register native /soloswarm slash command (or custom options.command)
       const dCommand = await ctx.command.transform((commands) => {
         commands.add({
           name: commandName,
@@ -437,7 +437,7 @@ export function createPlugin(pluginOptions = {}) {
               return;
             }
 
-            // /conduct <objective> -> enable dynamic orchestrator mode & start native /goal
+            // /soloswarm <objective> -> enable dynamic orchestrator mode & start native /goal
             await setState(m.sessionID, {
               enabled: true,
               objective: raw,
