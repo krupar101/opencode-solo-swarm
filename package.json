@@ -1,6 +1,6 @@
 {
   "name": "opencode-solo-swarm",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Dynamic ephemeral specialist subagents on a strict 1-at-a-time FIFO queue for OpenCode — swarm-grade focus on 1 local GPU or rate-limited APIs.",
   "type": "module",
   "main": "./src/index.js",

@@ -43,7 +43,8 @@ User: /soloswarm <objective>
 
 - **Zero predefined agent `.md` files:** The model invents whatever expert role fits the work (`physics-debugger`, `sql-migration-auditor`, `localization-editor`, `visual-qa-critic`, etc.). Unknown role names automatically resolve onto native `general` with an ephemeral `# Dynamic Specialist Persona` anchored across compactions.
 - **Strict 1-at-a-time FIFO mutex:** Emit 3–6 subagent calls in a single turn to build a wave queue; each runs solo on your GPU until completion before the next launches.
-- **Fail-fast mid-wave dependency guard:** By default (`fail-fast`), if an earlier specialist in a wave fails, errors, or aborts, remaining queued specialists from that wave are automatically skipped so dependent tasks never waste GPU time building on broken state. Switch to `/soloswarm mode continue` anytime for independent fan-out batches.
+- **Fail-fast mid-wave dependency guard (hard & soft failures):** By default (`fail-fast`), if an earlier specialist in a wave throws, aborts, ends with a failed session outcome, or reports `SOLO_SWARM_STATUS: FAILED` / `BLOCKED`, remaining queued specialists from that wave are automatically skipped so dependent tasks never waste GPU time building on broken state. Switch to `/soloswarm mode continue` anytime for independent fan-out batches.
+- **Fresh on-disk inspection for dependent chains:** Every dynamic specialist is instructed to inspect live files, symbols, and `git status`/`diff` on disk before editing, rather than assuming pre-wave paths or names from the Orchestrator's brief.
 - **Zero-touch on normal sessions:** Sessions where `/soloswarm` isn't active behave 100% identically to stock OpenCode.
 - **Abort-safe & hot-reload safe:** Cancelling a turn interrupts the active child and cleanly releases the lock; `opencode reload` disposes immediately with zero hangs.
 - **Zero runtime dependencies:** Plain ESM JavaScript using OpenCode's official plugin APIs.
@@ -113,8 +114,12 @@ For large multi-wave projects (OpenCode's built-in `/goal` objective is capped a
 
 Sequential waves are commonly ordered so specialist #2 builds on specialist #1's changes and specialist #3 verifies both.
 
-- In **`fail-fast` mode (default)**, if specialist #1 throws, is interrupted, or ends with a failed session outcome (`failed` / `error` / `aborted`), any remaining queued specialists from **that same parent wave** are immediately cancelled with a clear skip error pointing to the failed upstream specialist. Unrelated sessions sharing the GPU queue are untouched, and the Orchestrator's next wave starts fresh.
-- In **`continue` mode** (`/soloswarm mode continue`), each queued specialist runs regardless of earlier failures—useful when fanning out over independent files or read-only audits.
+- **Fresh on-disk inspection:** Each specialist's injected persona instructs it to read the live on-disk files, symbols, and `git status`/`diff` rather than trusting pre-wave paths or symbol names assumed before earlier specialists ran.
+- **Hard & soft failure detection (`fail-fast`, default):**
+  - **Hard failures:** thrown tool errors, aborts/interrupts, or child sessions ending with `failed` / `error` / `aborted`.
+  - **Soft failures:** each specialist is asked to end its report with a standalone `SOLO_SWARM_STATUS: OK`, `SOLO_SWARM_STATUS: FAILED <reason>`, or `SOLO_SWARM_STATUS: BLOCKED <reason>` line. Only visible assistant text is scanned (`reasoning` blocks are ignored), and only the final status line counts so quoting the convention never causes false positives.
+  - When either failure occurs in **`fail-fast` mode**, remaining queued specialists from **that same parent wave** are immediately cancelled with a clear skip error pointing to the failed upstream specialist. Unrelated sessions sharing the GPU queue are untouched, and the Orchestrator's next wave starts fresh.
+- **`continue` mode (`/soloswarm mode continue`):** Each queued specialist runs regardless of earlier failures—useful when fanning out over independent files or read-only audits.
 
 ### Viewing Subagents in OpenCode TUI
 

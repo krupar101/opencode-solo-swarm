@@ -21,8 +21,8 @@ function buildOrchestratorPrompt(commandName, failureMode) {
     "2. **Invent task-specific experts on the fly:** Pass any descriptive specialist role name directly in `subagent.agent` (for example: `architecture-refactorer`, `combat-ai-engineer`, `localization-editor`, `visual-qa-critic`, `security-auditor`, or built-in `explore` for fast read-only search). OpenCode automatically runs each invented specialist in a fresh, isolated child session with its own clean context.",
     "3. **Write self-contained specialist briefs:** Because each child starts with a clean context, give it its exact role, relevant file paths/contracts, clear boundaries (what to touch and what not to touch), verification steps to run, and ask for a concise structured report (changed files, verification results, open issues).",
     "4. **Coarse-grained tasks (single-GPU KV cache efficiency):** Give each specialist a substantial, self-contained milestone (roughly 10-30 tool calls) rather than trivial 1-step edits, so GPU KV-cache reuse stays high.",
-    "5. **Ordered FIFO waves & dependencies:** You may emit multiple `subagent` calls in one turn to form an ordered work queue. OpenCode runs them **strictly one-by-one in queue order** on your single GPU. Order dependent steps sequentially (each sees the committed workspace changes left by the previous specialist).",
-    `6. **Mid-wave failure safety:** ${modeRule}`,
+    "5. **Ordered FIFO waves & dependencies:** You may emit multiple `subagent` calls in one turn to form an ordered work queue. OpenCode runs them **strictly one-by-one in queue order** on your single GPU. Order dependent steps sequentially (each sees the on-disk workspace state left by the previous specialist; remind downstream tasks to verify current files/symbols on disk rather than relying on pre-wave assumptions).",
+    `6. **Mid-wave failure safety (hard & soft failures):** ${modeRule}`,
     "7. **Independent verification before finishing:** Before confirming completion, spin up a fresh QA/verification specialist (e.g. `qa-verifier` or `visual-qa-critic`) to run tests and inspect any artifacts in its own isolated context so verbose logs and raw images stay out of your context.",
     "8. **Iterate until truly complete:** After each wave reports back, review all results, spin up the next wave of specialists to fix defects or tackle the next milestone, and only conclude once all requirements and verification checks pass.",
   ].join("\n");
@@ -131,8 +131,82 @@ export function buildDynamicPersonaHeader(role) {
   return [
     `# Dynamic Specialist Persona: ${role}`,
     `You have been dynamically spun up by the Orchestrator in a fresh, isolated context to act as the **${role}** specialist for this specific task.`,
-    "Stay focused strictly on your assigned scope, verify your work with concrete checks before finishing, and return a concise structured report (findings/changes, exact verification results, and any remaining issues) for the Orchestrator.",
+    "1. **Inspect current on-disk state first:** Earlier specialists in this sequential wave may have created, moved, renamed, or edited files before your turn started. Always read the live files, symbols, and git status/diff on disk rather than relying on pre-wave paths or assumptions from the Orchestrator's brief.",
+    "2. **Stay focused & verify:** Work strictly within your assigned scope, verify your changes with concrete checks before finishing, and return a concise structured report (changed files, exact verification results, and any remaining issues) for the Orchestrator.",
+    "3. **Report a final status line:** End your final response with a standalone line: `SOLO_SWARM_STATUS: OK` if your task and verification checks succeeded, or `SOLO_SWARM_STATUS: FAILED <brief reason>` / `SOLO_SWARM_STATUS: BLOCKED <brief reason>` if checks remain failing or you could not complete the milestone.",
   ].join("\n");
+}
+
+/**
+ * Extracts visible assistant text parts (explicitly ignoring `reasoning` blocks)
+ * and checks the final standalone `SOLO_SWARM_STATUS:` line for soft failures.
+ * Returns a short failure reason string, or null if OK / not present.
+ */
+export function detectSoftFailure(messagesResponse) {
+  if (!messagesResponse) return null;
+  const items = Array.isArray(messagesResponse)
+    ? messagesResponse
+    : Array.isArray(messagesResponse?.data)
+      ? messagesResponse.data
+      : Array.isArray(messagesResponse?.items)
+        ? messagesResponse.items
+        : [];
+  if (items.length === 0) return null;
+
+  // Find the most recent assistant message (handles ascending or descending order)
+  let latestAssistant = null;
+  for (const msg of items) {
+    if (!msg || typeof msg !== "object") continue;
+    const role = String(msg.type ?? msg.role ?? msg.info?.role ?? "").toLowerCase();
+    if (role !== "assistant") continue;
+    const created = Number(
+      msg.time?.created ?? msg.time_created ?? msg.info?.time?.created ?? 0,
+    );
+    const prevCreated = Number(
+      latestAssistant?.time?.created ??
+        latestAssistant?.time_created ??
+        latestAssistant?.info?.time?.created ??
+        -1,
+    );
+    if (!latestAssistant || created >= prevCreated) {
+      latestAssistant = msg;
+    }
+  }
+  if (!latestAssistant) return null;
+
+  const blocks = Array.isArray(latestAssistant.content)
+    ? latestAssistant.content
+    : Array.isArray(latestAssistant.parts)
+      ? latestAssistant.parts
+      : typeof latestAssistant.text === "string"
+        ? [{ type: "text", text: latestAssistant.text }]
+        : [];
+
+  const visibleText = blocks
+    .filter((b) => b && b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text)
+    .join("\n");
+
+  if (!visibleText) return null;
+
+  // Match standalone SOLO_SWARM_STATUS lines; evaluate the LAST occurrence so
+  // quoting the convention earlier in the report never triggers a false positive.
+  const re =
+    /^\s*(?:[-*>\s]*)(?:[*_`]{0,2})SOLO_SWARM_STATUS(?:[*_`]{0,2})\s*:\s*(?:[*_`]{0,2})(OK|FAILED|BLOCKED)\b(?:[*_`]{0,2})(.*)$/gim;
+  let lastMatch = null;
+  let m;
+  while ((m = re.exec(visibleText)) !== null) {
+    lastMatch = m;
+  }
+  if (!lastMatch) return null;
+
+  const verdict = lastMatch[1].toUpperCase();
+  if (verdict === "OK") return null;
+
+  const detail = lastMatch[2].replace(/^[\s:\-\u2014]+/, "").trim();
+  return detail
+    ? `specialist reported ${verdict}: ${detail.slice(0, 140)}`
+    : `specialist reported ${verdict}`;
 }
 
 /**
@@ -415,6 +489,35 @@ export function createPlugin(pluginOptions = {}) {
                   childFailure = detectChildFailure(childInfo);
                 } catch {
                   // ignore lookup failures
+                }
+
+                // Soft-failure check: inspect the child's final visible assistant text
+                // for a standalone `SOLO_SWARM_STATUS: FAILED | BLOCKED` status line.
+                if (!childFailure) {
+                  try {
+                    const listMessages =
+                      typeof ctx.session?.message?.list === "function"
+                        ? () =>
+                            ctx.session.message.list({
+                              sessionID: childSessionID,
+                              limit: 2,
+                              type: "assistant",
+                            })
+                        : typeof ctx.session?.messages === "function"
+                          ? () =>
+                              ctx.session.messages({
+                                sessionID: childSessionID,
+                                limit: 2,
+                                type: "assistant",
+                              })
+                          : null;
+                    if (listMessages) {
+                      const msgs = await listMessages();
+                      childFailure = detectSoftFailure(msgs);
+                    }
+                  } catch {
+                    // ignore message-read failures
+                  }
                 }
 
                 let skippedCount = 0;

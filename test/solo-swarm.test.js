@@ -1,14 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import plugin, {
+  buildDynamicPersonaHeader,
   createFifoQueue,
   createPlugin,
   detectChildFailure,
+  detectSoftFailure,
 } from "../src/index.js";
 
 function createMockHost() {
   const storage = new Map();
   const sessions = new Map();
+  const sessionMessages = new Map();
   const commands = new Map();
   const tools = new Map();
   const hooks = new Map();
@@ -47,6 +50,11 @@ function createMockHost() {
     },
     session: {
       get: async ({ sessionID }) => sessions.get(sessionID) ?? null,
+      message: {
+        list: async ({ sessionID }) => ({
+          data: sessionMessages.get(sessionID) ?? [],
+        }),
+      },
       command: async (payload) => {
         commandCalls.push(payload);
       },
@@ -152,9 +160,25 @@ function createMockHost() {
     hooks,
     commandCalls,
     interrupted,
-    finishChild: (childID, outcome = "succeeded") => {
+    finishChild: (childID, outcome = "succeeded", assistantText = null) => {
       const s = sessions.get(childID);
       if (s) s.idle_outcome = outcome;
+      if (assistantText !== null) {
+        sessionMessages.set(childID, [
+          {
+            id: `msg_${childID}`,
+            type: "assistant",
+            time: { created: Date.now() },
+            content: [
+              {
+                type: "reasoning",
+                text: "Remember: if it failed, write SOLO_SWARM_STATUS: FAILED",
+              },
+              { type: "text", text: assistantText },
+            ],
+          },
+        ]);
+      }
       const r = waitResolvers.get(childID);
       assert.ok(r, `expected child ${childID} to be waiting`);
       waitResolvers.delete(childID);
@@ -210,6 +234,129 @@ test("detectChildFailure classifies succeeded vs failed/errored session states",
   assert.match(detectChildFailure({ idle_outcome: "failed" }), /failed/);
   assert.match(detectChildFailure({ data: { idleOutcome: "aborted" } }), /aborted/);
   assert.match(detectChildFailure({ error: { message: "boom" } }), /boom/);
+});
+
+test("detectSoftFailure parses visible SOLO_SWARM_STATUS lines and ignores reasoning blocks", () => {
+  // Reasoning block mentioning FAILED must NOT trigger a false positive when visible text is OK
+  assert.equal(
+    detectSoftFailure({
+      data: [
+        {
+          type: "assistant",
+          time: { created: 10 },
+          content: [
+            { type: "reasoning", text: "SOLO_SWARM_STATUS: FAILED draft thought" },
+            { type: "text", text: "All checks green.\nSOLO_SWARM_STATUS: OK" },
+          ],
+        },
+      ],
+    }),
+    null,
+  );
+
+  // Quoting the convention earlier + finishing with OK must NOT trigger
+  assert.equal(
+    detectSoftFailure([
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "text",
+            text: "Format:\nSOLO_SWARM_STATUS: FAILED reason\nDone.\nSOLO_SWARM_STATUS: OK",
+          },
+        ],
+      },
+    ]),
+    null,
+  );
+
+  // Missing status line safely returns null
+  assert.equal(
+    detectSoftFailure([{ type: "assistant", content: [{ type: "text", text: "Done." }] }]),
+    null,
+  );
+
+  // Explicit FAILED & BLOCKED lines (including markdown styling) trigger soft failure
+  assert.match(
+    detectSoftFailure({
+      data: [
+        {
+          type: "assistant",
+          content: [
+            {
+              type: "text",
+              text: "Summary...\n**SOLO_SWARM_STATUS: FAILED** 3 unit tests still red",
+            },
+          ],
+        },
+      ],
+    }),
+    /specialist reported FAILED: 3 unit tests still red/,
+  );
+
+  assert.match(
+    detectSoftFailure({
+      data: [
+        {
+          type: "assistant",
+          content: [
+            {
+              type: "text",
+              text: "- `SOLO_SWARM_STATUS: BLOCKED` — missing migration file",
+            },
+          ],
+        },
+      ],
+    }),
+    /specialist reported BLOCKED: missing migration file/,
+  );
+
+  // Persona header explicitly instructs fresh on-disk inspection and SOLO_SWARM_STATUS reporting
+  const header = buildDynamicPersonaHeader("migrator");
+  assert.match(header, /Inspect current on-disk state first/);
+  assert.match(header, /SOLO_SWARM_STATUS: OK/);
+});
+
+test("soft failure (SOLO_SWARM_STATUS: FAILED) halts remaining dependent specialists in fail-fast mode", async () => {
+  const host = createMockHost();
+  const dispose = await plugin.setup(host.ctx);
+
+  const cmd = host.commands.get("soloswarm");
+  await cmd.execute({ sessionID: "p_soft", prompt: { text: "on" } });
+
+  const subagent = host.tools.get("subagent");
+  const p1 = subagent.execute(
+    { agent: "builder", description: "Implement API", prompt: "Build API" },
+    { sessionID: "p_soft" },
+  );
+  const p2 = subagent.execute(
+    { agent: "tester", description: "Run e2e suite", prompt: "Test API" },
+    { sessionID: "p_soft" },
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  // Child exits cleanly at the session layer ("succeeded") but reports a soft failure
+  host.finishChild(
+    "child_1",
+    "succeeded",
+    "Could not get integration suite passing.\nSOLO_SWARM_STATUS: FAILED 2 integration tests still failing",
+  );
+
+  const r1 = await p1;
+  assert.match(r1.content, /FAILED sequentially on GPU/);
+  assert.match(r1.content, /specialist reported FAILED: 2 integration tests still failing/);
+  assert.match(r1.content, /skipped 1 remaining queued specialist/);
+
+  await assert.rejects(
+    () => p2,
+    (err) => {
+      assert.match(err.message, /Skipped queued specialist \[tester\]/);
+      assert.match(err.message, /2 integration tests still failing/);
+      return true;
+    },
+  );
+
+  await dispose();
 });
 
 test("non-soloswarm sessions bypass FIFO queue and dynamic persona rewriting", async () => {
