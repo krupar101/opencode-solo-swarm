@@ -1,6 +1,6 @@
 # opencode-solo-swarm (`/soloswarm`)
 
-> **Swarm-grade multi-agent focus on a single GPU (or rate-limited API) — zero predefined agent files, zero parallel VRAM contention, 100% native OpenCode.**
+> **Swarm-grade multi-agent focus on a single GPU (or rate-limited API) — zero predefined agent files, zero parallel VRAM contention, fail-fast wave safety, 100% native OpenCode.**
 
 `opencode-solo-swarm` is a zero-dependency OpenCode plugin that lets an Orchestrator dynamically invent task-specific specialist subagents on the fly and execute them **strictly 1-at-a-time in a FIFO queue** using OpenCode's native `subagent` tool and `/goal` loop.
 
@@ -23,14 +23,14 @@ User: /soloswarm <objective>
 │  Orchestrator (Lean Thread)│  Plans milestones, invents specialist roles,
 │  Native /goal loop         │  reviews concise reports, never bloats context
 └────────────┬───────────────┘
-             │ emits ordered batch of native `subagent` calls
+             │ emits ordered wave of native `subagent` calls
              ▼
 ┌──────────────────────────────────────────────────────────┐
-│            Strict 1-at-a-Time FIFO GPU Queue             │
+│     Strict 1-at-a-Time FIFO GPU Queue (fail-fast wave)   │
 │                                                          │
 │  [1. architecture-refactorer]  ──▶ runs alone (clean ctx)│
-│  [2. stealth-systems-engineer] ──▶ waits, then runs alone│
-│  [3. qa-verifier]              ──▶ waits, then runs alone│
+│  [2. stealth-systems-engineer] ──▶ waits, builds on #1   │
+│  [3. qa-verifier]              ──▶ waits, verifies #1+#2 │
 └────────────┬─────────────────────────────────────────────┘
              │ <background-result> summaries delivered back
              ▼
@@ -43,6 +43,7 @@ User: /soloswarm <objective>
 
 - **Zero predefined agent `.md` files:** The model invents whatever expert role fits the work (`physics-debugger`, `sql-migration-auditor`, `localization-editor`, `visual-qa-critic`, etc.). Unknown role names automatically resolve onto native `general` with an ephemeral `# Dynamic Specialist Persona` anchored across compactions.
 - **Strict 1-at-a-time FIFO mutex:** Emit 3–6 subagent calls in a single turn to build a wave queue; each runs solo on your GPU until completion before the next launches.
+- **Fail-fast mid-wave dependency guard:** By default (`fail-fast`), if an earlier specialist in a wave fails, errors, or aborts, remaining queued specialists from that wave are automatically skipped so dependent tasks never waste GPU time building on broken state. Switch to `/soloswarm mode continue` anytime for independent fan-out batches.
 - **Zero-touch on normal sessions:** Sessions where `/soloswarm` isn't active behave 100% identically to stock OpenCode.
 - **Abort-safe & hot-reload safe:** Cancelling a turn interrupts the active child and cleanly releases the lock; `opencode reload` disposes immediately with zero hangs.
 - **Zero runtime dependencies:** Plain ESM JavaScript using OpenCode's official plugin APIs.
@@ -51,7 +52,7 @@ User: /soloswarm <objective>
 
 ## Installation
 
-### Option 1 — Via OpenCode CLI (once published to npm)
+### Option 1 — Via OpenCode CLI
 
 ```bash
 opencode plugin add opencode-solo-swarm
@@ -99,12 +100,21 @@ For large multi-wave projects (OpenCode's built-in `/goal` objective is capped a
 | Command | Behavior |
 |---|---|
 | `/soloswarm <objective>` | Enables Solo-Swarm orchestrator mode and starts native `/goal` |
-| `/soloswarm status` | Shows active status, truncated objective, currently running GPU worker, and pending FIFO queue |
+| `/soloswarm status` | Shows active status, wave failure policy, truncated objective, currently running GPU worker, and pending FIFO queue |
+| `/soloswarm mode fail-fast` | *(Default)* Skips remaining queued specialists in a wave if an earlier specialist fails or aborts |
+| `/soloswarm mode continue` | Continues running remaining queued specialists even if an earlier one fails (for independent tasks) |
 | `/soloswarm pause` | Pauses the active `/goal` loop |
 | `/soloswarm resume` | Re-enables orchestrator mode and resumes `/goal` (also grants a fresh 50-round allowance) |
 | `/soloswarm on` | Enables dynamic specialist + FIFO queue mode without starting `/goal` |
 | `/soloswarm off` | Disables orchestrator mode for this session |
 | `/soloswarm clear` | Disables orchestrator mode and clears the active `/goal` |
+
+### Dependent Waves & Mid-Wave Failure Handling
+
+Sequential waves are commonly ordered so specialist #2 builds on specialist #1's changes and specialist #3 verifies both.
+
+- In **`fail-fast` mode (default)**, if specialist #1 throws, is interrupted, or ends with a failed session outcome (`failed` / `error` / `aborted`), any remaining queued specialists from **that same parent wave** are immediately cancelled with a clear skip error pointing to the failed upstream specialist. Unrelated sessions sharing the GPU queue are untouched, and the Orchestrator's next wave starts fresh.
+- In **`continue` mode** (`/soloswarm mode continue`), each queued specialist runs regardless of earlier failures—useful when fanning out over independent files or read-only audits.
 
 ### Viewing Subagents in OpenCode TUI
 
@@ -118,7 +128,7 @@ For large multi-wave projects (OpenCode's built-in `/goal` objective is capped a
 
 - **Coarse-grained tasks win:** Switching between the Orchestrator and each worker evicts Ollama's single KV-cache slot once. `opencode-solo-swarm` explicitly guides the Orchestrator to assign substantial milestones (~10–30 tool calls per specialist) so each worker stays hot in KV-cache for minutes at a time.
 - **Works great on quantized 27B–35B models:** Because each specialist starts fresh and only loads files relevant to its milestone (while raw test logs and screenshots stay inside child sessions), quantized models stay dramatically sharper than in a single compacted thread.
-- **Avoid `opencode reload` mid-batch:** Reloading OpenCode shuts down the previous location instance; the active worker finishes, and any queued waiters are cancelled cleanly (the Orchestrator recovers on the next turn, though letting a wave finish first avoids re-dispatching).
+- **Avoid `opencode reload` mid-batch:** Reloading OpenCode shuts down the previous workspace/plugin instance; the active worker finishes, and any queued waiters are cancelled cleanly (the Orchestrator recovers on the next turn, though letting a wave finish first avoids re-dispatching).
 
 ---
 

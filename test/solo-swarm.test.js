@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import plugin, { createFifoQueue, createPlugin } from "../src/index.js";
+import plugin, {
+  createFifoQueue,
+  createPlugin,
+  detectChildFailure,
+} from "../src/index.js";
 
 function createMockHost() {
   const storage = new Map();
@@ -22,6 +26,7 @@ function createMockHost() {
         id: childID,
         parentID: toolCtx?.sessionID ?? null,
         input,
+        idle_outcome: "succeeded",
       });
       return {
         output: {
@@ -47,6 +52,8 @@ function createMockHost() {
       },
       interrupt: async ({ sessionID }) => {
         interrupted.push(sessionID);
+        const s = sessions.get(sessionID);
+        if (s) s.idle_outcome = "interrupted";
         const r = waitResolvers.get(sessionID);
         if (r) {
           waitResolvers.delete(sessionID);
@@ -145,11 +152,21 @@ function createMockHost() {
     hooks,
     commandCalls,
     interrupted,
-    finishChild: (childID) => {
+    finishChild: (childID, outcome = "succeeded") => {
+      const s = sessions.get(childID);
+      if (s) s.idle_outcome = outcome;
       const r = waitResolvers.get(childID);
       assert.ok(r, `expected child ${childID} to be waiting`);
       waitResolvers.delete(childID);
       r.resolve();
+    },
+    failChildWait: (childID, err) => {
+      const s = sessions.get(childID);
+      if (s) s.idle_outcome = "failed";
+      const r = waitResolvers.get(childID);
+      assert.ok(r, `expected child ${childID} to be waiting`);
+      waitResolvers.delete(childID);
+      r.reject(err);
     },
     emitEvent: (evt) => {
       const next = eventResolvers.shift();
@@ -185,6 +202,14 @@ test("createFifoQueue enforces strict 1-at-a-time ordering and supports abort", 
 
   q.release();
   assert.equal(q.isBusy(), false);
+});
+
+test("detectChildFailure classifies succeeded vs failed/errored session states", () => {
+  assert.equal(detectChildFailure(null), null);
+  assert.equal(detectChildFailure({ idle_outcome: "succeeded" }), null);
+  assert.match(detectChildFailure({ idle_outcome: "failed" }), /failed/);
+  assert.match(detectChildFailure({ data: { idleOutcome: "aborted" } }), /aborted/);
+  assert.match(detectChildFailure({ error: { message: "boom" } }), /boom/);
 });
 
 test("non-soloswarm sessions bypass FIFO queue and dynamic persona rewriting", async () => {
@@ -223,7 +248,6 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
     text: "Refactor auth and add tests",
   });
 
-  // Parent context hook injects Orchestrator guidance & queue note
   const parentCtxEvent = {
     sessionID: "parent_1",
     system: [{ type: "text", text: "Base prompt" }],
@@ -231,13 +255,16 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
   };
   await host.hooks.get("context")(parentCtxEvent);
   assert.ok(
-    parentCtxEvent.system.some((s) => s.text.includes("# Orchestrator Mode (/soloswarm")),
+    parentCtxEvent.system.some((s) =>
+      s.text.includes("# Orchestrator Mode (/soloswarm"),
+    ),
   );
   assert.ok(
-    parentCtxEvent.tools.subagent.description.includes("[SOLO-SWARM DYNAMIC SPECIALISTS"),
+    parentCtxEvent.tools.subagent.description.includes(
+      "[SOLO-SWARM DYNAMIC SPECIALISTS",
+    ),
   );
 
-  // Dispatch 2 invented specialists simultaneously -> must run strictly sequentially
   const subagent = host.tools.get("subagent");
   const events = [];
 
@@ -269,7 +296,6 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
       return res;
     });
 
-  // Give microtasks a tick: child_1 should be running, child_2 must NOT be spawned yet
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(host.sessions.has("child_1"));
   assert.equal(host.sessions.has("child_2"), false);
@@ -277,9 +303,10 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
   const c1Input = host.sessions.get("child_1").input;
   assert.equal(c1Input.agent, "general");
   assert.equal(c1Input.description, "[auth-refactorer] Refactor token flow");
-  assert.ok(c1Input.prompt.includes("# Dynamic Specialist Persona: auth-refactorer"));
+  assert.ok(
+    c1Input.prompt.includes("# Dynamic Specialist Persona: auth-refactorer"),
+  );
 
-  // Child context hook keeps persona anchored WITHOUT injecting Orchestrator prompt
   const childCtxEvent = {
     sessionID: "child_1",
     system: [{ type: "text", text: "Base" }],
@@ -296,18 +323,17 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
     false,
   );
 
-  // Status shows child_1 running and 1 queued
   await assert.rejects(
     () => cmd.execute({ sessionID: "parent_1", prompt: { text: "status" } }),
     (err) => {
       assert.match(err.message, /ACTIVE/);
+      assert.match(err.message, /Wave failure policy: fail-fast/);
       assert.match(err.message, /Running on GPU: \[auth-refactorer\]/);
       assert.match(err.message, /Queued subagents: 1/);
       return true;
     },
   );
 
-  // Complete child_1 -> child_2 starts next
   host.finishChild("child_1");
   const r1 = await p1;
   assert.equal(r1.output.status, "running");
@@ -325,7 +351,6 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
   await p2;
   assert.deepEqual(events, ["done-1", "done-2"]);
 
-  // Follow-up to existing sessionID does NOT duplicate persona header
   const pFollow = subagent.execute(
     {
       agent: "qa-verifier",
@@ -343,24 +368,86 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
   await dispose();
 });
 
-test("aborting an active specialist interrupts the child and cleanly releases the FIFO lock", async () => {
+test("fail-fast mode (default) skips remaining dependent specialists in the same wave without blocking other sessions", async () => {
   const host = createMockHost();
   const dispose = await plugin.setup(host.ctx);
 
-  await host.commands
-    .get("soloswarm")
-    .execute({ sessionID: "p_abort", prompt: { text: "on" } });
+  const cmd = host.commands.get("soloswarm");
+  await cmd.execute({ sessionID: "parent_A", prompt: { text: "on" } });
+  await cmd.execute({ sessionID: "parent_B", prompt: { text: "on" } });
+
+  const subagent = host.tools.get("subagent");
+
+  const a1 = subagent.execute(
+    { agent: "refactorer", description: "Split main.gd", prompt: "Refactor" },
+    { sessionID: "parent_A" },
+  );
+  const a2 = subagent.execute(
+    { agent: "feature-builder", description: "Build on split", prompt: "Build" },
+    { sessionID: "parent_A" },
+  );
+  const b1 = subagent.execute(
+    { agent: "unrelated-auditor", description: "Audit docs", prompt: "Audit" },
+    { sessionID: "parent_B" },
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(host.sessions.has("child_1"));
+  assert.equal(host.sessions.has("child_2"), false);
+
+  // child_1 finishes with idle_outcome="failed" -> a2 skipped, b1 STILL runs cleanly!
+  host.finishChild("child_1", "failed");
+  const rA1 = await a1;
+  assert.match(rA1.content, /FAILED sequentially on GPU/);
+  assert.match(rA1.content, /skipped 1 remaining queued specialist/);
+
+  await assert.rejects(
+    () => a2,
+    (err) => {
+      assert.match(err.message, /Skipped queued specialist \[feature-builder\]/);
+      assert.match(err.message, /earlier specialist \[refactorer\]/);
+      return true;
+    },
+  );
+
+  // Unrelated parent_B specialist must proceed without being cancelled
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(host.sessions.has("child_2"));
+  assert.equal(host.sessions.get("child_2").parentID, "parent_B");
+  host.finishChild("child_2", "succeeded");
+  await b1;
+
+  // Next fresh wave from parent_A starts cleanly with no stale halt state
+  const aNext = subagent.execute(
+    { agent: "retry-refactorer", description: "Retry split", prompt: "Retry" },
+    { sessionID: "parent_A" },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(host.sessions.has("child_3"));
+  host.finishChild("child_3", "succeeded");
+  const rNext = await aNext;
+  assert.match(rNext.content, /completed sequentially on GPU/);
+
+  await dispose();
+});
+
+test("continue mode keeps running remaining queued specialists even after an earlier failure", async () => {
+  const host = createMockHost();
+  const dispose = await plugin.setup(host.ctx);
+
+  const cmd = host.commands.get("soloswarm");
+  await cmd.execute({ sessionID: "p_cont", prompt: { text: "mode continue" } });
 
   const subagent = host.tools.get("subagent");
   const ac1 = new AbortController();
 
   const p1 = subagent.execute(
-    { agent: "slow-worker", description: "Long task", prompt: "Do work" },
-    { sessionID: "p_abort", signal: ac1.signal },
+    { agent: "worker-1", description: "Independent task 1", prompt: "Do 1" },
+    { sessionID: "p_cont", signal: ac1.signal },
   );
   const p2 = subagent.execute(
-    { agent: "next-worker", description: "Next task", prompt: "Do next" },
-    { sessionID: "p_abort" },
+    { agent: "worker-2", description: "Independent task 2", prompt: "Do 2" },
+    { sessionID: "p_cont" },
   );
 
   await new Promise((r) => setTimeout(r, 15));
@@ -368,22 +455,28 @@ test("aborting an active specialist interrupts the child and cleanly releases th
   await assert.rejects(() => p1);
   assert.deepEqual(host.interrupted, ["child_1"]);
 
-  // Queue MUST NOT deadlock -> child_2 starts cleanly
+  // Because mode is "continue", child_2 MUST still launch and finish cleanly
   await new Promise((r) => setTimeout(r, 15));
   assert.ok(host.sessions.has("child_2"));
-  host.finishChild("child_2");
-  await p2;
+  host.finishChild("child_2", "succeeded");
+  const r2 = await p2;
+  assert.match(r2.content, /completed sequentially on GPU/);
 
   await dispose();
 });
 
-test("command lifecycle (on/off/pause/resume/clear/status truncation) & instant dispose", async () => {
+test("command lifecycle (mode validation, on/off/pause/resume/clear/status truncation) & instant dispose", async () => {
   const host = createMockHost();
   const custom = createPlugin({ command: "conduct" });
   const dispose = await custom.setup(host.ctx);
 
   const cmd = host.commands.get("conduct");
   assert.ok(cmd, "expected custom /conduct command");
+
+  await assert.rejects(
+    () => cmd.execute({ sessionID: "s1", prompt: { text: "mode bogus" } }),
+    /Invalid mode/,
+  );
 
   const longObj = "A".repeat(200);
   await cmd.execute({ sessionID: "s1", prompt: { text: longObj } });
@@ -403,5 +496,8 @@ test("command lifecycle (on/off/pause/resume/clear/status truncation) & instant 
 
   const start = Date.now();
   await dispose();
-  assert.ok(Date.now() - start < 200, "dispose must complete immediately without hanging");
+  assert.ok(
+    Date.now() - start < 200,
+    "dispose must complete immediately without hanging",
+  );
 });

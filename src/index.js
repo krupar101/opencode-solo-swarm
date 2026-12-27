@@ -1,11 +1,17 @@
 const STORAGE_PREFIX = "solo-swarm:session:";
 const DEFAULT_COMMAND = "soloswarm";
+const DEFAULT_FAILURE_MODE = "fail-fast";
 
 function buildUsage(commandName) {
-  return `Usage: /${commandName} <objective> | on | off | status | pause | resume | clear`;
+  return `Usage: /${commandName} <objective> | on | off | status | mode <fail-fast|continue> | pause | resume | clear`;
 }
 
-function buildOrchestratorPrompt(commandName) {
+function buildOrchestratorPrompt(commandName, failureMode) {
+  const modeRule =
+    failureMode === "continue"
+      ? "Current failure policy is **continue**: if a specialist fails, remaining queued specialists in the batch still run. Use this only for independent tasks."
+      : "Current failure policy is **fail-fast** (default): if a specialist fails or aborts mid-wave, any remaining queued specialists in the same wave are automatically skipped so dependent tasks never build on broken state. Review the failure before re-dispatching.";
+
   return [
     `# Orchestrator Mode (/${commandName} - Dynamic Specialists + Sequential 1-GPU Queue)`,
     "You are the **Orchestrator**. You do not rely on a fixed set of predefined experts - instead, you **dynamically invent and spin up whatever specialist subagents the current task requires** via OpenCode's native `subagent` tool, which in this session is serialized by a strict **1-at-a-time FIFO GPU queue**.",
@@ -15,10 +21,10 @@ function buildOrchestratorPrompt(commandName) {
     "2. **Invent task-specific experts on the fly:** Pass any descriptive specialist role name directly in `subagent.agent` (for example: `architecture-refactorer`, `combat-ai-engineer`, `localization-editor`, `visual-qa-critic`, `security-auditor`, or built-in `explore` for fast read-only search). OpenCode automatically runs each invented specialist in a fresh, isolated child session with its own clean context.",
     "3. **Write self-contained specialist briefs:** Because each child starts with a clean context, give it its exact role, relevant file paths/contracts, clear boundaries (what to touch and what not to touch), verification steps to run, and ask for a concise structured report (changed files, verification results, open issues).",
     "4. **Coarse-grained tasks (single-GPU KV cache efficiency):** Give each specialist a substantial, self-contained milestone (roughly 10-30 tool calls) rather than trivial 1-step edits, so GPU KV-cache reuse stays high.",
-    "5. **Ordered FIFO batches:** You may emit multiple `subagent` calls in one turn to form an ordered work queue. OpenCode runs them **strictly one-by-one in queue order** on your single GPU and delivers all `<background-result>` reports back to you once the queue drains.",
-    "6. **Avoid accidental file collisions:** Only put two specialists touching the same files in one batch when the second intentionally builds on or verifies the first (since the first finishes completely before the second starts).",
+    "5. **Ordered FIFO waves & dependencies:** You may emit multiple `subagent` calls in one turn to form an ordered work queue. OpenCode runs them **strictly one-by-one in queue order** on your single GPU. Order dependent steps sequentially (each sees the committed workspace changes left by the previous specialist).",
+    `6. **Mid-wave failure safety:** ${modeRule}`,
     "7. **Independent verification before finishing:** Before confirming completion, spin up a fresh QA/verification specialist (e.g. `qa-verifier` or `visual-qa-critic`) to run tests and inspect any artifacts in its own isolated context so verbose logs and raw images stay out of your context.",
-    "8. **Iterate until truly complete:** After each batch reports back, review all results, spin up the next wave of specialists to fix defects or tackle the next milestone, and only conclude once all requirements and verification checks pass.",
+    "8. **Iterate until truly complete:** After each wave reports back, review all results, spin up the next wave of specialists to fix defects or tackle the next milestone, and only conclude once all requirements and verification checks pass.",
   ].join("\n");
 }
 
@@ -26,11 +32,12 @@ const SUBAGENT_QUEUE_NOTE = [
   "",
   "[SOLO-SWARM DYNAMIC SPECIALISTS + SEQUENTIAL 1-GPU QUEUE ACTIVE]",
   "- You may pass ANY invented specialist role name in `agent` (e.g. `physics-debugger`, `ui-polish-engineer`, `test-verifier`, or built-in `explore`/`general`); unknown role names are automatically spun up on native `general` in a fresh isolated session with that specialist persona.",
-  "- All `subagent` calls execute strictly **1-at-a-time in FIFO order** on a single GPU. You may emit multiple `subagent` calls in one turn to queue an ordered batch; each waits until its child finishes before the next starts, and all `<background-result>` reports arrive when the batch completes.",
+  "- All `subagent` calls execute strictly **1-at-a-time in FIFO order** on a single GPU. Under default `fail-fast` mode, if an earlier specialist in a wave fails or aborts, remaining queued specialists in that wave are automatically skipped so dependent work does not cascade on broken state.",
 ].join("\n");
 
 /**
- * Simple abort-aware FIFO mutex ensuring strictly one subagent runs at a time.
+ * Simple abort-aware FIFO mutex ensuring strictly one subagent runs at a time,
+ * with wave-scoped cancellation support for mid-wave failures.
  */
 export function createFifoQueue() {
   let busy = false;
@@ -58,6 +65,29 @@ export function createFifoQueue() {
     });
   };
 
+  /**
+   * Immediately reject and remove any queued waiters matching `predicate`.
+   * Returns the number of cancelled waiters.
+   */
+  const failWaiters = (predicate, makeError) => {
+    let cancelled = 0;
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const entry = waiters[i];
+      if (!predicate(entry.meta)) continue;
+      waiters.splice(i, 1);
+      if (entry.onAbort && entry.meta?.signal) {
+        entry.meta.signal.removeEventListener("abort", entry.onAbort);
+      }
+      cancelled++;
+      const err =
+        typeof makeError === "function"
+          ? makeError(entry.meta)
+          : new Error("Queued subagent skipped after earlier wave failure.");
+      entry.reject(err);
+    }
+    return cancelled;
+  };
+
   const release = () => {
     while (waiters.length > 0) {
       const next = waiters.shift();
@@ -73,6 +103,7 @@ export function createFifoQueue() {
 
   return {
     acquire,
+    failWaiters,
     release,
     pending: () => waiters.map((w) => w.meta),
     isBusy: () => busy,
@@ -104,18 +135,59 @@ export function buildDynamicPersonaHeader(role) {
   ].join("\n");
 }
 
+/**
+ * Inspects a finished child session info object for failure outcomes.
+ * Returns a short failure reason string, or null if the session did not fail.
+ */
+export function detectChildFailure(info) {
+  if (!info || typeof info !== "object") return null;
+  const data = info.data && typeof info.data === "object" ? info.data : info;
+  const outcome = String(
+    data.idle_outcome ?? data.idleOutcome ?? data.outcome ?? "",
+  ).toLowerCase();
+  const status = String(data.status ?? "").toLowerCase();
+
+  if (
+    outcome === "failed" ||
+    outcome === "error" ||
+    outcome === "aborted" ||
+    outcome === "interrupted" ||
+    outcome === "cancelled"
+  ) {
+    return `child session ended with outcome "${outcome}"`;
+  }
+  if (status === "failed" || status === "error") {
+    return `child session ended with status "${status}"`;
+  }
+  if (data.error) {
+    const msg =
+      typeof data.error === "string"
+        ? data.error
+        : data.error?.message ?? "unknown error";
+    return `child session error: ${msg}`;
+  }
+  return null;
+}
+
 function normalizeCommandName(raw) {
   if (typeof raw !== "string") return DEFAULT_COMMAND;
   const cleaned = raw.trim().replace(/^\/+/, "").toLowerCase();
   return /^[a-z][a-z0-9_-]*$/.test(cleaned) ? cleaned : DEFAULT_COMMAND;
 }
 
+function normalizeFailureMode(raw) {
+  if (typeof raw !== "string") return DEFAULT_FAILURE_MODE;
+  const cleaned = raw.trim().toLowerCase();
+  return cleaned === "continue" ? "continue" : "fail-fast";
+}
+
 /**
  * Factory for creating an opencode-solo-swarm plugin instance with optional config.
- * @param {{ command?: string, id?: string }} [pluginOptions]
+ * @param {{ command?: string, id?: string, failureMode?: "fail-fast" | "continue" }} [pluginOptions]
  */
 export function createPlugin(pluginOptions = {}) {
   const defaultCommand = normalizeCommandName(pluginOptions?.command);
+  const defaultFailureMode = normalizeFailureMode(pluginOptions?.failureMode);
   const pluginId =
     typeof pluginOptions?.id === "string" && pluginOptions.id.trim()
       ? pluginOptions.id.trim()
@@ -127,8 +199,10 @@ export function createPlugin(pluginOptions = {}) {
       const commandName = normalizeCommandName(
         runtimeOptions?.command ?? defaultCommand,
       );
+      const baseFailureMode = normalizeFailureMode(
+        runtimeOptions?.failureMode ?? defaultFailureMode,
+      );
       const usage = buildUsage(commandName);
-      const orchestratorPrompt = buildOrchestratorPrompt(commandName);
       const orchestratorMarker = `# Orchestrator Mode (/${commandName}`;
 
       const queue = createFifoQueue();
@@ -154,14 +228,14 @@ export function createPlugin(pluginOptions = {}) {
         }
       };
 
-      // Check if this session (or any ancestor session) has solo-swarm active
-      const isOrchestratedBranch = async (sessionID) => {
+      // Resolve the controlling orchestrated root session state (if any)
+      const findOrchestratedState = async (sessionID) => {
         let cur = sessionID;
         const seen = new Set();
         while (cur && !seen.has(cur)) {
           seen.add(cur);
           const st = await getState(cur);
-          if (st?.enabled) return true;
+          if (st?.enabled) return { rootSessionID: cur, state: st };
           try {
             const info = await ctx.session.get({ sessionID: cur });
             cur = info?.parentID ?? info?.data?.parentID;
@@ -169,7 +243,7 @@ export function createPlugin(pluginOptions = {}) {
             break;
           }
         }
-        return false;
+        return null;
       };
 
       const resolveDynamicAgent = async (input) => {
@@ -227,9 +301,11 @@ export function createPlugin(pluginOptions = {}) {
 
       const formatStatus = async (sessionID) => {
         const st = await getState(sessionID);
+        const failureMode = normalizeFailureMode(st?.failureMode ?? baseFailureMode);
         const pending = queue.pending();
         const lines = [
           `Solo-Swarm (/${commandName}): ${st?.enabled ? "ACTIVE (dynamic specialists + sequential 1-GPU FIFO queue)" : "inactive"}`,
+          `Wave failure policy: ${failureMode}${failureMode === "fail-fast" ? " (skips remaining queued tasks in wave on failure)" : " (continues queued tasks on failure)"}`,
         ];
         if (st?.objective) {
           const obj = st.objective.replace(/\s+/g, " ").trim();
@@ -255,24 +331,40 @@ export function createPlugin(pluginOptions = {}) {
         return lines.join("\n");
       };
 
-      // 1. Wrap native `subagent` tool with dynamic persona resolution + strict FIFO 1-GPU serialization
+      // 1. Wrap native `subagent` tool with dynamic persona resolution,
+      //    strict FIFO 1-GPU serialization, and fail-fast mid-wave dependency guarding
       const dTool = await ctx.tool.transform((tools) => {
         tools.update("subagent", (tool) => {
           const originalExecute = tool.execute;
           tool.execute = async (input, toolCtx) => {
-            const serialize = await isOrchestratedBranch(toolCtx?.sessionID);
-            if (!serialize) {
+            const orchestrated = await findOrchestratedState(toolCtx?.sessionID);
+            if (!orchestrated) {
               return originalExecute(input, toolCtx);
             }
 
+            const failureMode = normalizeFailureMode(
+              orchestrated.state?.failureMode ?? baseFailureMode,
+            );
+            const parentSessionID = toolCtx?.sessionID;
             const { effectiveInput, dynamicRole, displayRole } =
               await resolveDynamicAgent(input);
             const signal = toolCtx?.signal;
             const meta = {
-              parentSessionID: toolCtx?.sessionID,
+              parentSessionID,
               agent: displayRole,
               description: effectiveInput?.description ?? "task",
               signal,
+            };
+
+            const cancelParentWave = (reason) => {
+              if (failureMode !== "fail-fast" || !parentSessionID) return 0;
+              return queue.failWaiters(
+                (m) => m.parentSessionID === parentSessionID,
+                (m) =>
+                  new Error(
+                    `Skipped queued specialist [${m.agent}] ("${m.description}") because earlier specialist [${displayRole}] ("${meta.description}") failed in this wave (${reason}). Review the failure before re-dispatching dependent tasks.`,
+                  ),
+              );
             };
 
             await queue.acquire(meta, signal);
@@ -294,7 +386,7 @@ export function createPlugin(pluginOptions = {}) {
                 }
                 activeWorker = {
                   childSessionID,
-                  parentSessionID: toolCtx?.sessionID,
+                  parentSessionID,
                   agent: displayRole,
                   description: meta.description,
                   startedAt: Date.now(),
@@ -315,11 +407,33 @@ export function createPlugin(pluginOptions = {}) {
 
                 await ctx.session.wait({ sessionID: childSessionID }, { signal });
 
-                const doneMsg = [
-                  `Queued specialist subagent completed sequentially on GPU (role: ${displayRole}, task: "${meta.description}", sessionID: ${childSessionID}).`,
-                  `Its full report is delivered via <background-result kind="subagent">.`,
-                  `If other specialists were queued in this batch, wait for them to finish, then review all reports before planning the next iteration.`,
-                ].join("\n");
+                let childFailure = null;
+                try {
+                  const childInfo = await ctx.session.get({
+                    sessionID: childSessionID,
+                  });
+                  childFailure = detectChildFailure(childInfo);
+                } catch {
+                  // ignore lookup failures
+                }
+
+                let skippedCount = 0;
+                if (childFailure) {
+                  skippedCount = cancelParentWave(childFailure);
+                }
+
+                const doneMsg = childFailure
+                  ? [
+                      `Queued specialist subagent FAILED sequentially on GPU (role: ${displayRole}, task: "${meta.description}", sessionID: ${childSessionID}, reason: ${childFailure}).`,
+                      skippedCount > 0
+                        ? `Fail-fast wave policy skipped ${skippedCount} remaining queued specialist(s) in this wave so dependent work does not run on broken state.`
+                        : `Inspect the child report/error before dispatching dependent tasks.`,
+                    ].join("\n")
+                  : [
+                      `Queued specialist subagent completed sequentially on GPU (role: ${displayRole}, task: "${meta.description}", sessionID: ${childSessionID}).`,
+                      `Its full report is delivered via <background-result kind="subagent">.`,
+                      `If other specialists were queued in this batch, wait for them to finish, then review all reports before planning the next iteration.`,
+                    ].join("\n");
 
                 if (res && typeof res === "object") {
                   if (res.output && typeof res.output === "object") {
@@ -330,6 +444,13 @@ export function createPlugin(pluginOptions = {}) {
               }
 
               return res;
+            } catch (err) {
+              const reason =
+                err instanceof Error && err.message
+                  ? err.message
+                  : "execution error";
+              cancelParentWave(reason);
+              throw err;
             } finally {
               if (onAbort && signal) {
                 signal.removeEventListener("abort", onAbort);
@@ -360,7 +481,12 @@ export function createPlugin(pluginOptions = {}) {
         const st = await getState(e.sessionID);
         if (!st?.enabled) return;
 
-        appendSystemBlock(e.system, orchestratorPrompt, orchestratorMarker);
+        const failureMode = normalizeFailureMode(st.failureMode ?? baseFailureMode);
+        appendSystemBlock(
+          e.system,
+          buildOrchestratorPrompt(commandName, failureMode),
+          orchestratorMarker,
+        );
 
         if (
           e.tools?.subagent &&
@@ -380,7 +506,8 @@ export function createPlugin(pluginOptions = {}) {
       const dCommand = await ctx.command.transform((commands) => {
         commands.add({
           name: commandName,
-          description: `orchestrate dynamic specialists in a sequential 1-GPU queue [<objective>|on|off|status|pause|resume|clear]`,
+          description:
+            "orchestrate dynamic specialists in a sequential 1-GPU queue [<objective>|on|off|status|mode|pause|resume|clear]",
           execute: async (m) => {
             const raw = (m.prompt?.text ?? "").trim();
             const lower = raw.toLowerCase();
@@ -389,11 +516,29 @@ export function createPlugin(pluginOptions = {}) {
               throw new Error(await formatStatus(m.sessionID));
             }
 
+            if (lower === "mode" || lower.startsWith("mode ")) {
+              const arg = lower.slice(4).trim();
+              if (arg !== "fail-fast" && arg !== "continue") {
+                throw new Error(
+                  `Invalid mode "${arg}". Expected: /${commandName} mode fail-fast | /${commandName} mode continue`,
+                );
+              }
+              const prev = await getState(m.sessionID);
+              await setState(m.sessionID, {
+                ...(prev ?? {}),
+                enabled: prev?.enabled ?? true,
+                failureMode: arg,
+                updatedAt: Date.now(),
+              });
+              return;
+            }
+
             if (lower === "on") {
               const prev = await getState(m.sessionID);
               await setState(m.sessionID, {
                 ...(prev ?? {}),
                 enabled: true,
+                failureMode: prev?.failureMode ?? baseFailureMode,
                 updatedAt: Date.now(),
               });
               return;
@@ -410,6 +555,7 @@ export function createPlugin(pluginOptions = {}) {
                 await setState(m.sessionID, {
                   ...(prev ?? {}),
                   enabled: true,
+                  failureMode: prev?.failureMode ?? baseFailureMode,
                   updatedAt: Date.now(),
                 });
               }
@@ -438,9 +584,11 @@ export function createPlugin(pluginOptions = {}) {
             }
 
             // /soloswarm <objective> -> enable dynamic orchestrator mode & start native /goal
+            const prev = await getState(m.sessionID);
             await setState(m.sessionID, {
               enabled: true,
               objective: raw,
+              failureMode: prev?.failureMode ?? baseFailureMode,
               updatedAt: Date.now(),
             });
 
