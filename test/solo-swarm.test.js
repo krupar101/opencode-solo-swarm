@@ -6,6 +6,7 @@ import plugin, {
   createPlugin,
   detectChildFailure,
   detectSoftFailure,
+  extractOrphanShellIds,
 } from "../src/index.js";
 
 function createMockHost() {
@@ -726,6 +727,219 @@ test("/soloswarm pause lets active worker finish, cancels queued workers, blocks
   host.finishChild("child_2", "succeeded", "Done.\nSOLO_SWARM_STATUS: OK");
   const r3 = await w3;
   assert.match(r3.content, /completed sequentially on GPU/);
+
+  await dispose();
+});
+
+test("extractOrphanShellIds filters running non-persistent shells and respects session scope", () => {
+  const jobs = {
+    data: [
+      { kind: "shell", id: "sh_1", sessionID: "child_1", status: "running" },
+      { kind: "shell", shellID: "sh_2", sessionID: "child_1", status: "running", persistent: true },
+      { kind: "shell", id: "sh_3", sessionID: "child_1", status: "completed" },
+      { kind: "shell", id: "sh_4", sessionID: "child_other", status: "running" },
+      { kind: "subagent", id: "ses_child", sessionID: "child_1", status: "running" },
+      { kind: "shell", id: "sh_1", sessionID: "child_1", status: "running" },
+      { kind: "shell", id: "sh_bad;rm -rf", sessionID: "child_1", status: "running" },
+    ],
+  };
+
+  assert.deepEqual(extractOrphanShellIds(jobs, "child_1"), ["sh_1"]);
+  assert.deepEqual(
+    extractOrphanShellIds(jobs, "child_1", { includeDescendants: true }),
+    ["sh_1", "sh_4"],
+  );
+
+  // experimental.idle background items omit `status` (all entries are live)
+  assert.deepEqual(
+    extractOrphanShellIds(
+      [
+        { kind: "shell", sessionID: "child_1", shellID: "sh_idle_1", command: "godot --headless" },
+        { kind: "shell", sessionID: "child_1", shellID: "sh_srv", command: "npm run dev", persistent: true },
+      ],
+      "child_1",
+    ),
+    ["sh_idle_1"],
+  );
+});
+
+test("reaps orphaned child background shells quietly before releasing FIFO lock to next specialist", async () => {
+  const host = createMockHost();
+  const events = [];
+  const cancelledJobs = [];
+
+  // Register a mock `shell` tool so the plugin can track backgrounded shells too
+  host.tools.set("shell", {
+    execute: async (input) => {
+      if (input.command.includes("hang")) {
+        return {
+          output: {
+            shellID: "sh_hung_test",
+            pid: 99999,
+            persistent: Boolean(input.persistent),
+          },
+        };
+      }
+      if (input.command.includes("dev-server")) {
+        return {
+          output: {
+            shellID: "sh_dev_srv",
+            pid: 99998,
+            persistent: true,
+          },
+        };
+      }
+      return { output: { exitCode: 0 } };
+    },
+  });
+
+  const p = createPlugin({
+    listJobs: async ({ sessionID }) => ({
+      data:
+        sessionID === "child_1"
+          ? [
+              { kind: "shell", id: "sh_hung_test", sessionID: "child_1", status: "running" },
+              { kind: "shell", id: "sh_dev_srv", sessionID: "child_1", status: "running", persistent: true },
+              { kind: "shell", id: "sh_grandchild_hung", sessionID: "grandchild_1", status: "running" },
+            ]
+          : [],
+    }),
+    cancelJob: async ({ id, quiet, sessionID }) => {
+      events.push(`cancel:${id}`);
+      cancelledJobs.push({ id, quiet, sessionID });
+      return true;
+    },
+  });
+
+  const dispose = await p.setup(host.ctx);
+
+  const cmd = host.commands.get("soloswarm");
+  await cmd.execute({ sessionID: "p_reap", prompt: { text: "on" } });
+
+  const subagent = host.tools.get("subagent");
+  const w1 = subagent.execute(
+    { agent: "builder", description: "Run suite", prompt: "Build" },
+    { sessionID: "p_reap" },
+  );
+  const w2 = subagent
+    .execute(
+      { agent: "verifier", description: "Verify next", prompt: "Verify" },
+      { sessionID: "p_reap" },
+    )
+    .then((res) => {
+      events.push("done:child_2");
+      return res;
+    });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(host.sessions.has("child_1"));
+  assert.equal(host.sessions.has("child_2"), false);
+
+  // Specialist #1 runs a hanging test and a persistent dev server
+  const shell = host.tools.get("shell");
+  await shell.execute({ command: "godot --headless hang" }, { sessionID: "child_1" });
+  await shell.execute(
+    { command: "npm run dev-server", persistent: true },
+    { sessionID: "child_1" },
+  );
+
+  // Wrap child_2 launch detection to prove cancellation happens BEFORE child_2 starts
+  const origWait = host.ctx.session.wait;
+  host.ctx.session.wait = (args, opts) => {
+    events.push(`start:${args.sessionID}`);
+    return origWait(args, opts);
+  };
+
+  host.finishChild("child_1", "succeeded", "Done.\nSOLO_SWARM_STATUS: OK");
+  const r1 = await w1;
+
+  assert.match(r1.content, /Quietly cancelled 2 orphaned background shell job\(s\)/);
+  assert.deepEqual(cancelledJobs, [
+    { id: "sh_hung_test", quiet: true, sessionID: "child_1" },
+    { id: "sh_grandchild_hung", quiet: true, sessionID: "child_1" },
+  ]);
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(host.sessions.has("child_2"));
+  // Both cancels MUST happen strictly before child_2 launches
+  assert.ok(events.indexOf("cancel:sh_hung_test") < events.indexOf("start:child_2"));
+  assert.ok(events.indexOf("cancel:sh_grandchild_hung") < events.indexOf("start:child_2"));
+
+  host.finishChild("child_2", "succeeded", "All green.\nSOLO_SWARM_STATUS: OK");
+  await w2;
+
+  await dispose();
+});
+
+test("reap respects experimental.idle ground truth and /soloswarm reap off|on", async () => {
+  const host = createMockHost();
+  const cancelled = [];
+
+  host.tools.set("shell", {
+    execute: async () => ({ output: { shellID: "sh_slow_but_finished" } }),
+  });
+
+  const p = createPlugin({
+    cancelJob: async ({ id }) => {
+      cancelled.push(id);
+      return true;
+    },
+  });
+  const dispose = await p.setup(host.ctx);
+
+  const cmd = host.commands.get("soloswarm");
+  await cmd.execute({ sessionID: "p_idle", prompt: { text: "on" } });
+
+  const subagent = host.tools.get("subagent");
+  const w1 = subagent.execute(
+    { agent: "tester", description: "Run slow tests", prompt: "Test" },
+    { sessionID: "p_idle" },
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  await host.tools.get("shell").execute({ command: "npm test" }, { sessionID: "child_1" });
+
+  // Shell finished normally before child went idle -> experimental.idle reports empty background
+  await host.hooks.get("experimental.idle")({
+    sessionID: "child_1",
+    background: [],
+  });
+  host.finishChild("child_1", "succeeded", "All green.\nSOLO_SWARM_STATUS: OK");
+  const r1 = await w1;
+  assert.deepEqual(cancelled, []);
+  assert.doesNotMatch(r1.content, /orphaned background shell/);
+
+  // Toggle `/soloswarm reap off` -> leaves leftover shells untouched and shows in status
+  await assert.rejects(
+    () => cmd.execute({ sessionID: "p_idle", prompt: { text: "reap bogus" } }),
+    /Invalid reap setting/,
+  );
+  await cmd.execute({ sessionID: "p_idle", prompt: { text: "reap off" } });
+  await assert.rejects(
+    () => cmd.execute({ sessionID: "p_idle", prompt: { text: "status" } }),
+    /Orphan shell reaper: off/,
+  );
+
+  const w2 = subagent.execute(
+    { agent: "server-starter", description: "Keep shell alive", prompt: "Start" },
+    { sessionID: "p_idle" },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  await host.hooks.get("experimental.idle")({
+    sessionID: "child_2",
+    background: [{ kind: "shell", sessionID: "child_2", shellID: "sh_keep_me", command: "vite" }],
+  });
+  host.finishChild("child_2", "succeeded", "Running.\nSOLO_SWARM_STATUS: OK");
+  await w2;
+  assert.deepEqual(cancelled, []);
+
+  // Re-enable `/soloswarm reap on` -> status reflects on and persona mentions cleanup
+  await cmd.execute({ sessionID: "p_idle", prompt: { text: "reap on" } });
+  await assert.rejects(
+    () => cmd.execute({ sessionID: "p_idle", prompt: { text: "status" } }),
+    /Orphan shell reaper: on/,
+  );
+  assert.match(buildDynamicPersonaHeader("auditor"), /Clean up background processes/);
 
   await dispose();
 });

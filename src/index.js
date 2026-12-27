@@ -1,9 +1,14 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
+
 const STORAGE_PREFIX = "solo-swarm:session:";
 const DEFAULT_COMMAND = "soloswarm";
 const DEFAULT_FAILURE_MODE = "fail-fast";
+const DEFAULT_REAP_ORPHAN_SHELLS = true;
+const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]+$/;
 
 function buildUsage(commandName) {
-  return `Usage: /${commandName} <objective> | on | off | status | mode <fail-fast|continue> | pause | resume | clear`;
+  return `Usage: /${commandName} <objective> | on | off | status | mode <fail-fast|continue> | reap <on|off> | pause | resume | clear`;
 }
 
 function buildOrchestratorPrompt(commandName, failureMode) {
@@ -134,6 +139,7 @@ export function buildDynamicPersonaHeader(role) {
     "1. **Inspect current on-disk state first:** Earlier specialists in this sequential wave may have created, moved, renamed, or edited files before your turn started. Always read the live files, symbols, and git status/diff on disk rather than relying on pre-wave paths or assumptions from the Orchestrator's brief.",
     "2. **Stay focused & verify:** Work strictly within your assigned scope, verify your changes with concrete checks before finishing, and return a concise structured report (changed files, exact verification results, and any remaining issues) for the Orchestrator.",
     "3. **Report a final status line:** End your final response with a standalone line: `SOLO_SWARM_STATUS: OK` if your task and verification checks succeeded, or `SOLO_SWARM_STATUS: FAILED <brief reason>` / `SOLO_SWARM_STATUS: BLOCKED <brief reason>` if checks remain failing or you could not complete the milestone.",
+    "4. **Clean up background processes:** Wrap potentially blocking test or probe commands with a timeout, and do not leave hung background shell commands running when you finish.",
   ].join("\n");
 }
 
@@ -255,13 +261,111 @@ function normalizeFailureMode(raw) {
   return cleaned === "continue" ? "continue" : "fail-fast";
 }
 
+function normalizeReapOrphanShells(raw, fallback = DEFAULT_REAP_ORPHAN_SHELLS) {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const cleaned = raw.trim().toLowerCase();
+    if (cleaned === "off" || cleaned === "false" || cleaned === "0") return false;
+    if (cleaned === "on" || cleaned === "true" || cleaned === "1") return true;
+  }
+  return fallback;
+}
+
+/**
+ * Extracts active, non-persistent shell job IDs from an OpenCode job list
+ * response or `experimental.idle` background array.
+ */
+export function extractOrphanShellIds(jobsResponse, childSessionID = null, { includeDescendants = false } = {}) {
+  const items = Array.isArray(jobsResponse)
+    ? jobsResponse
+    : Array.isArray(jobsResponse?.data)
+      ? jobsResponse.data
+      : Array.isArray(jobsResponse?.items)
+        ? jobsResponse.items
+        : [];
+  if (items.length === 0) return [];
+
+  const seen = new Set();
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (item.kind !== "shell") continue;
+    if (item.persistent === true) continue;
+    if (item.status !== undefined && item.status !== "running") continue;
+    if (
+      childSessionID &&
+      !includeDescendants &&
+      item.sessionID &&
+      item.sessionID !== childSessionID
+    ) {
+      continue;
+    }
+    const id =
+      typeof item.shellID === "string" && item.shellID
+        ? item.shellID
+        : typeof item.id === "string" && item.id
+          ? item.id
+          : null;
+    if (id && SAFE_JOB_ID_RE.test(id)) {
+      seen.add(id);
+    }
+  }
+  return [...seen];
+}
+
+function execFileAsync(bin, args, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        bin,
+        args,
+        { timeout: timeoutMs, windowsHide: true, maxBuffer: 512 * 1024 },
+        (err, stdout) => {
+          if (err) {
+            resolve({ ok: false, stdout: "" });
+          } else {
+            resolve({ ok: true, stdout: typeof stdout === "string" ? stdout : "" });
+          }
+        },
+      );
+    } catch {
+      resolve({ ok: false, stdout: "" });
+    }
+  });
+}
+
+function resolveOpencodeBin(ctx, pluginOptions) {
+  if (typeof pluginOptions?.opencodeBin === "string" && pluginOptions.opencodeBin.trim()) {
+    return pluginOptions.opencodeBin.trim();
+  }
+  const exe = path.basename(process.execPath || "").toLowerCase();
+  if (exe === "opencode" || exe === "opencode.exe" || exe.startsWith("opencode-")) {
+    return process.execPath;
+  }
+  if (ctx?.app?.name) {
+    return "opencode";
+  }
+  return null;
+}
+
 /**
  * Factory for creating an opencode-solo-swarm plugin instance with optional config.
- * @param {{ command?: string, id?: string, failureMode?: "fail-fast" | "continue" }} [pluginOptions]
+ * @param {{
+ *   command?: string,
+ *   id?: string,
+ *   failureMode?: "fail-fast" | "continue",
+ *   reapOrphanShells?: boolean,
+ *   opencodeBin?: string,
+ *   listJobs?: (query: { sessionID: string, kind: "shell", status: "running", descendants: boolean }) => Promise<unknown>,
+ *   cancelJob?: (params: { id: string, quiet: boolean, sessionID: string }) => Promise<unknown>,
+ * }} [pluginOptions]
  */
 export function createPlugin(pluginOptions = {}) {
   const defaultCommand = normalizeCommandName(pluginOptions?.command);
   const defaultFailureMode = normalizeFailureMode(pluginOptions?.failureMode);
+  const defaultReapOrphanShells = normalizeReapOrphanShells(
+    pluginOptions?.reapOrphanShells,
+    DEFAULT_REAP_ORPHAN_SHELLS,
+  );
   const pluginId =
     typeof pluginOptions?.id === "string" && pluginOptions.id.trim()
       ? pluginOptions.id.trim()
@@ -276,11 +380,19 @@ export function createPlugin(pluginOptions = {}) {
       const baseFailureMode = normalizeFailureMode(
         runtimeOptions?.failureMode ?? defaultFailureMode,
       );
+      const baseReapOrphanShells = normalizeReapOrphanShells(
+        runtimeOptions?.reapOrphanShells,
+        defaultReapOrphanShells,
+      );
+      const opencodeBin = resolveOpencodeBin(ctx, pluginOptions);
       const usage = buildUsage(commandName);
       const orchestratorMarker = `# Orchestrator Mode (/${commandName}`;
 
       const queue = createFifoQueue();
       const childPersonas = new Map(); // childSessionID -> dynamic role string
+      const managedChildren = new Set(); // all Solo-Swarm child session IDs
+      const childBackgroundShells = new Map(); // childSessionID -> Set<shellID>
+      let cancelToolExecute = null;
       let activeWorker = null;
 
       const getState = async (sessionID) => {
@@ -373,9 +485,175 @@ export function createPlugin(pluginOptions = {}) {
         };
       };
 
+      const trackChildShell = (sessionID, shellID) => {
+        if (!sessionID || typeof shellID !== "string" || !SAFE_JOB_ID_RE.test(shellID)) {
+          return;
+        }
+        let set = childBackgroundShells.get(sessionID);
+        if (!set) {
+          set = new Set();
+          childBackgroundShells.set(sessionID, set);
+        }
+        set.add(shellID);
+      };
+
+      const listRunningChildShellJobs = async (childSessionID) => {
+        if (!childSessionID) return null;
+        if (typeof pluginOptions?.listJobs === "function") {
+          try {
+            const resp = await pluginOptions.listJobs({
+              sessionID: childSessionID,
+              kind: "shell",
+              status: "running",
+              descendants: true,
+            });
+            return extractOrphanShellIds(resp, childSessionID, {
+              includeDescendants: true,
+            });
+          } catch {
+            return null;
+          }
+        }
+        if (typeof ctx.experimental?.job?.list === "function") {
+          try {
+            const resp = await ctx.experimental.job.list({
+              sessionID: childSessionID,
+              kind: "shell",
+              status: "running",
+              descendants: true,
+            });
+            return extractOrphanShellIds(resp, childSessionID, {
+              includeDescendants: true,
+            });
+          } catch {
+            return null;
+          }
+        }
+        if (opencodeBin && SAFE_JOB_ID_RE.test(childSessionID)) {
+          const { ok, stdout } = await execFileAsync(opencodeBin, [
+            "api",
+            "experimental.job.list",
+            "--param",
+            `sessionID=${childSessionID}`,
+            "--param",
+            "kind=shell",
+            "--param",
+            "status=running",
+            "--param",
+            "descendants=true",
+          ]);
+          if (ok && stdout.trim()) {
+            try {
+              const parsed = JSON.parse(stdout);
+              return extractOrphanShellIds(parsed, childSessionID, {
+                includeDescendants: true,
+              });
+            } catch {
+              return null;
+            }
+          }
+        }
+        return null;
+      };
+
+      const cancelBackgroundJobQuietly = async (shellID, childSessionID) => {
+        if (!shellID || !SAFE_JOB_ID_RE.test(shellID)) return false;
+
+        if (typeof pluginOptions?.cancelJob === "function") {
+          try {
+            const out = await pluginOptions.cancelJob({
+              id: shellID,
+              quiet: true,
+              sessionID: childSessionID,
+            });
+            return out !== false;
+          } catch {
+            return false;
+          }
+        }
+
+        if (typeof ctx.experimental?.job?.cancel === "function") {
+          try {
+            await ctx.experimental.job.cancel({ id: shellID, quiet: true });
+            return true;
+          } catch {
+            // fall through to next transport
+          }
+        }
+
+        if (typeof cancelToolExecute === "function" && childSessionID) {
+          try {
+            const res = await cancelToolExecute(
+              { ids: [shellID] },
+              { sessionID: childSessionID },
+            );
+            const text =
+              typeof res === "string"
+                ? res
+                : typeof res?.output === "string"
+                  ? res.output
+                  : "";
+            if (/^Cancelled\b/i.test(text.trim())) return true;
+            if (/already finished|No running background work/i.test(text)) {
+              return false;
+            }
+            return true;
+          } catch {
+            // fall through to CLI fallback
+          }
+        }
+
+        if (opencodeBin) {
+          const { ok } = await execFileAsync(opencodeBin, [
+            "api",
+            "experimental.job.cancel",
+            "--param",
+            `id=${shellID}`,
+            "--param",
+            "quiet=true",
+          ]);
+          return ok;
+        }
+
+        return false;
+      };
+
+      const reapChildOrphanShells = async (childSessionID, reapEnabled) => {
+        if (!childSessionID) return [];
+        const tracked = childBackgroundShells.get(childSessionID);
+        childBackgroundShells.delete(childSessionID);
+
+        if (!reapEnabled) return [];
+
+        // Prefer live ground-truth running jobs so shells that finished normally
+        // before the child went idle are never miscounted as reaped orphans.
+        const liveIds = await listRunningChildShellJobs(childSessionID);
+        const candidateIds = Array.isArray(liveIds)
+          ? liveIds
+          : tracked
+            ? [...tracked]
+            : [];
+
+        if (candidateIds.length === 0) return [];
+
+        const reaped = [];
+        for (const shellID of candidateIds) {
+          const cancelled = await cancelBackgroundJobQuietly(
+            shellID,
+            childSessionID,
+          );
+          if (cancelled) reaped.push(shellID);
+        }
+        return reaped;
+      };
+
       const formatStatus = async (sessionID) => {
         const st = await getState(sessionID);
         const failureMode = normalizeFailureMode(st?.failureMode ?? baseFailureMode);
+        const reapEnabled = normalizeReapOrphanShells(
+          st?.reapOrphanShells,
+          baseReapOrphanShells,
+        );
         const pending = queue.pending();
         const modeLabel = !st?.enabled
           ? "inactive"
@@ -387,6 +665,7 @@ export function createPlugin(pluginOptions = {}) {
         const lines = [
           `Solo-Swarm (/${commandName}): ${modeLabel}`,
           `Wave failure policy: ${failureMode}${failureMode === "fail-fast" ? " (skips remaining queued tasks in wave on failure)" : " (continues queued tasks on failure)"}`,
+          `Orphan shell reaper: ${reapEnabled ? "on (quietly cancels leftover child background shells before next worker)" : "off (leaves child background shells running)"}`,
         ];
         if (st?.objective) {
           const obj = st.objective.replace(/\s+/g, " ").trim();
@@ -413,8 +692,38 @@ export function createPlugin(pluginOptions = {}) {
       };
 
       // 1. Wrap native `subagent` tool with dynamic persona resolution,
-      //    strict FIFO 1-GPU serialization, and fail-fast mid-wave dependency guarding
+      //    strict FIFO 1-GPU serialization, fail-fast mid-wave dependency guarding,
+      //    and quiet orphan background-shell cleanup between workers
       const dTool = await ctx.tool.transform((tools) => {
+        tools.update("cancel", (tool) => {
+          if (typeof tool?.execute === "function") {
+            cancelToolExecute = tool.execute;
+          }
+        });
+
+        tools.update("shell", (tool) => {
+          const originalShellExecute = tool.execute;
+          tool.execute = async (input, toolCtx) => {
+            const sid = toolCtx?.sessionID;
+            if (!sid || !managedChildren.has(sid)) {
+              return originalShellExecute(input, toolCtx);
+            }
+            const res = await originalShellExecute(input, toolCtx);
+            const persistent =
+              input?.persistent === true || res?.output?.persistent === true;
+            const shellID =
+              typeof res?.output?.shellID === "string"
+                ? res.output.shellID
+                : typeof res?.shellID === "string"
+                  ? res.shellID
+                  : null;
+            if (!persistent && shellID) {
+              trackChildShell(sid, shellID);
+            }
+            return res;
+          };
+        });
+
         tools.update("subagent", (tool) => {
           const originalExecute = tool.execute;
           tool.execute = async (input, toolCtx) => {
@@ -459,25 +768,35 @@ export function createPlugin(pluginOptions = {}) {
             await queue.acquire(meta, signal);
             let childSessionID = null;
             let onAbort = null;
+            let reaped = false;
+            let reapEnabled = normalizeReapOrphanShells(
+              orchestrated.state?.reapOrphanShells,
+              baseReapOrphanShells,
+            );
 
             try {
               if (signal?.aborted) {
                 throw new Error("Queued subagent cancelled before launch.");
               }
 
-              // Re-check pause state right after waking from the FIFO queue
+              // Re-check pause & reap settings right after waking from the FIFO queue
               const latestRoot = await getState(rootSessionID);
               if (latestRoot?.paused) {
                 throw new Error(
                   `Solo-Swarm (/${commandName}) is paused by the user. Do not launch new subagents; summarize current progress and stop until /${commandName} resume.`,
                 );
               }
+              reapEnabled = normalizeReapOrphanShells(
+                latestRoot?.reapOrphanShells,
+                reapEnabled,
+              );
 
               const res = await originalExecute(effectiveInput, toolCtx);
               childSessionID =
                 res?.output?.sessionID ?? res?.metadata?.sessionID ?? null;
 
               if (childSessionID) {
+                managedChildren.add(childSessionID);
                 if (dynamicRole) {
                   childPersonas.set(childSessionID, dynamicRole);
                 }
@@ -503,6 +822,15 @@ export function createPlugin(pluginOptions = {}) {
                 }
 
                 await ctx.session.wait({ sessionID: childSessionID }, { signal });
+
+                // Reap any leftover non-persistent background shells owned by this child
+                // BEFORE releasing the FIFO lock so they cannot wake the finished child
+                // mid-wave in parallel with the next specialist or leak zombie processes.
+                const reapedShellIds = await reapChildOrphanShells(
+                  childSessionID,
+                  reapEnabled,
+                );
+                reaped = true;
 
                 let childFailure = null;
                 try {
@@ -548,15 +876,22 @@ export function createPlugin(pluginOptions = {}) {
                   skippedCount = cancelParentWave(childFailure);
                 }
 
+                const reapNote =
+                  reapedShellIds.length > 0
+                    ? `Quietly cancelled ${reapedShellIds.length} orphaned background shell job(s) left running by this specialist.`
+                    : null;
+
                 const doneMsg = childFailure
                   ? [
                       `Queued specialist subagent FAILED sequentially on GPU (role: ${displayRole}, task: "${meta.description}", sessionID: ${childSessionID}, reason: ${childFailure}).`,
+                      ...(reapNote ? [reapNote] : []),
                       skippedCount > 0
                         ? `Fail-fast wave policy skipped ${skippedCount} remaining queued specialist(s) in this wave so dependent work does not run on broken state.`
                         : `Inspect the child report/error before dispatching dependent tasks.`,
                     ].join("\n")
                   : [
                       `Queued specialist subagent completed sequentially on GPU (role: ${displayRole}, task: "${meta.description}", sessionID: ${childSessionID}).`,
+                      ...(reapNote ? [reapNote] : []),
                       `Its full report is delivered via <background-result kind="subagent">.`,
                       `If other specialists were queued in this batch, wait for them to finish, then review all reports before planning the next iteration.`,
                     ].join("\n");
@@ -580,6 +915,13 @@ export function createPlugin(pluginOptions = {}) {
             } finally {
               if (onAbort && signal) {
                 signal.removeEventListener("abort", onAbort);
+              }
+              if (childSessionID && !reaped) {
+                try {
+                  await reapChildOrphanShells(childSessionID, reapEnabled);
+                } catch {
+                  // never block queue release on cleanup errors
+                }
               }
               if (activeWorker && activeWorker.childSessionID === childSessionID) {
                 activeWorker = null;
@@ -636,12 +978,29 @@ export function createPlugin(pluginOptions = {}) {
         }
       });
 
+      // 2b. Capture exact live background shells when a managed child session goes idle
+      let dIdle = null;
+      try {
+        dIdle = await ctx.session.hook("experimental.idle", (e) => {
+          const sid = e?.sessionID;
+          if (!sid || !managedChildren.has(sid)) return;
+          const liveShells = extractOrphanShellIds(e?.background, sid);
+          if (liveShells.length > 0) {
+            childBackgroundShells.set(sid, new Set(liveShells));
+          } else {
+            childBackgroundShells.delete(sid);
+          }
+        });
+      } catch {
+        // optional hook on hosts without experimental.idle
+      }
+
       // 3. Register native /soloswarm slash command (or custom options.command)
       const dCommand = await ctx.command.transform((commands) => {
         commands.add({
           name: commandName,
           description:
-            "orchestrate dynamic specialists in a sequential 1-GPU queue [<objective>|on|off|status|mode|pause|resume|clear]",
+            "orchestrate dynamic specialists in a sequential 1-GPU queue [<objective>|on|off|status|mode|reap|pause|resume|clear]",
           execute: async (m) => {
             const raw = (m.prompt?.text ?? "").trim();
             const lower = raw.toLowerCase();
@@ -662,6 +1021,23 @@ export function createPlugin(pluginOptions = {}) {
                 ...(prev ?? {}),
                 enabled: prev?.enabled ?? true,
                 failureMode: arg,
+                updatedAt: Date.now(),
+              });
+              return;
+            }
+
+            if (lower === "reap" || lower.startsWith("reap ")) {
+              const arg = lower.slice(4).trim();
+              if (arg !== "on" && arg !== "off") {
+                throw new Error(
+                  `Invalid reap setting "${arg}". Expected: /${commandName} reap on | /${commandName} reap off`,
+                );
+              }
+              const prev = await getState(m.sessionID);
+              await setState(m.sessionID, {
+                ...(prev ?? {}),
+                enabled: prev?.enabled ?? true,
+                reapOrphanShells: arg === "on",
                 updatedAt: Date.now(),
               });
               return;
@@ -757,10 +1133,13 @@ export function createPlugin(pluginOptions = {}) {
             // /soloswarm <objective> -> enable dynamic orchestrator mode & start native /goal
             const prev = await getState(m.sessionID);
             await setState(m.sessionID, {
+              ...(prev ?? {}),
               enabled: true,
               paused: false,
               objective: raw,
               failureMode: prev?.failureMode ?? baseFailureMode,
+              reapOrphanShells:
+                prev?.reapOrphanShells ?? baseReapOrphanShells,
               updatedAt: Date.now(),
             });
 
@@ -799,6 +1178,8 @@ export function createPlugin(pluginOptions = {}) {
               const sid = step.value?.data?.sessionID;
               if (sid) {
                 childPersonas.delete(sid);
+                managedChildren.delete(sid);
+                childBackgroundShells.delete(sid);
                 await setState(sid, null).catch(() => {});
               }
             }
@@ -817,8 +1198,11 @@ export function createPlugin(pluginOptions = {}) {
         }
         await dTool?.dispose?.();
         await dContext?.dispose?.();
+        await dIdle?.dispose?.();
         await dCommand?.dispose?.();
         childPersonas.clear();
+        managedChildren.clear();
+        childBackgroundShells.clear();
       };
     },
   };

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.2 — 2026-12-27
+
+- **Automatic orphan background-shell cleanup between workers (`reapOrphanShells: true` by default):**
+  - Previously, if a specialist subagent left behind a hung or backgrounded `shell` job (`sh_...`) when it finished, OpenCode kept that process alive—allowing a late shell exit to wake the finished specialist back up in parallel with the next GPU worker, leaking background CPU/RAM, and inflating the `↓ N subagents` footer count.
+  - Now `opencode-solo-swarm` tracks child background shells (via the `shell` tool, `experimental.idle`, and OpenCode's running job list) and quietly cancels (`quiet: true`) any leftover non-persistent child shell jobs **before** releasing the FIFO lock to the next specialist. Persistent daemons (`persistent: true`) are preserved, and shells that finished cleanly before the child exited are never miscounted.
+- Added `/soloswarm reap on | off` subcommand (and `createPlugin({ reapOrphanShells })` option) plus `Orphan shell reaper` visibility in `/soloswarm status`.
+- Added a 1-line background-process hygiene reminder to the injected `# Dynamic Specialist Persona` header.
+- Expanded `node:test` coverage (`13` tests) covering orphan-shell filtering, strict pre-release quiet cancellation ordering, `persistent: true` preservation, `experimental.idle` ground-truth handling, and `/soloswarm reap on | off`.
+
 ## 1.2.1 — 2026-12-27
 
 - **Fixed `/soloswarm pause` mid-turn behavior:** Previously `/soloswarm pause` only paused OpenCode's outer `/goal` loop between turns, allowing an active Orchestrator turn to keep draining queued subagents or launch a new subagent right after the current worker finished. Now `/soloswarm pause` sets a plugin-level pause gate that:

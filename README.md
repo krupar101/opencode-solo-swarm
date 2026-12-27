@@ -44,6 +44,7 @@ User: /soloswarm <objective>
 - **Zero predefined agent `.md` files:** The model invents whatever expert role fits the work (`physics-debugger`, `sql-migration-auditor`, `localization-editor`, `visual-qa-critic`, etc.). Unknown role names automatically resolve onto native `general` with an ephemeral `# Dynamic Specialist Persona` anchored across compactions.
 - **Strict 1-at-a-time FIFO mutex:** Emit 3–6 subagent calls in a single turn to build a wave queue; each runs solo on your GPU until completion before the next launches.
 - **Fail-fast mid-wave dependency guard (hard & soft failures):** By default (`fail-fast`), if an earlier specialist in a wave throws, aborts, ends with a failed session outcome, or reports `SOLO_SWARM_STATUS: FAILED` / `BLOCKED`, remaining queued specialists from that wave are automatically skipped so dependent tasks never waste GPU time building on broken state. Switch to `/soloswarm mode continue` anytime for independent fan-out batches.
+- **Automatic orphan background-shell cleanup:** If a specialist exits while a hung or slow test/build `shell` command is still running in the background, `opencode-solo-swarm` quietly cancels (`quiet: true`) those non-persistent child shells **before** launching the next specialist—preventing late shell notifications from waking a finished worker in parallel with the next GPU worker or leaving zombie processes behind. Persistent servers (`persistent: true`) are preserved, and you can toggle cleanup via `/soloswarm reap off | on`.
 - **Fresh on-disk inspection for dependent chains:** Every dynamic specialist is instructed to inspect live files, symbols, and `git status`/`diff` on disk before editing, rather than assuming pre-wave paths or names from the Orchestrator's brief.
 - **Zero-touch on normal sessions:** Sessions where `/soloswarm` isn't active behave 100% identically to stock OpenCode.
 - **Abort-safe & hot-reload safe:** Cancelling a turn interrupts the active child and cleanly releases the lock; `opencode reload` disposes immediately with zero hangs.
@@ -104,6 +105,7 @@ For large multi-wave projects (OpenCode's built-in `/goal` objective is capped a
 | `/soloswarm status` | Shows active status, wave failure policy, truncated objective, currently running GPU worker, and pending FIFO queue |
 | `/soloswarm mode fail-fast` | *(Default)* Skips remaining queued specialists in a wave if an earlier specialist fails or aborts |
 | `/soloswarm mode continue` | Continues running remaining queued specialists even if an earlier one fails (for independent tasks) |
+| `/soloswarm reap on` / `off` | *(Default: `on`)* Quietly cancels leftover non-persistent background `shell` jobs from a finished specialist before starting the next worker |
 | `/soloswarm pause` | Pauses `/goal`, cancels not-yet-started queued workers, lets the active worker finish cleanly, and blocks new subagent launches (even mid-turn) until `/soloswarm resume` |
 | `/soloswarm resume` | Clears pause state, re-enables orchestrator mode, and resumes `/goal` (granting a fresh 50-round allowance) |
 | `/soloswarm on` | Enables dynamic specialist + FIFO queue mode without starting `/goal` |
