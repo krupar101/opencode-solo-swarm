@@ -435,8 +435,17 @@ export function createPlugin(pluginOptions = {}) {
       const resolveDynamicAgent = async (input) => {
         const requested =
           typeof input?.agent === "string" ? input.agent.trim() : "";
+        const rawDesc =
+          typeof input?.description === "string" && input.description.trim()
+            ? input.description.trim()
+            : "task";
         if (!requested) {
-          return { effectiveInput: input, dynamicRole: null, displayRole: "general" };
+          return {
+            effectiveInput: input,
+            dynamicRole: null,
+            displayRole: "general",
+            taskLabel: rawDesc,
+          };
         }
 
         let registeredSubagents = new Set(["general", "explore"]);
@@ -453,7 +462,12 @@ export function createPlugin(pluginOptions = {}) {
         }
 
         if (registeredSubagents.has(requested)) {
-          return { effectiveInput: input, dynamicRole: null, displayRole: requested };
+          return {
+            effectiveInput: input,
+            dynamicRole: null,
+            displayRole: requested,
+            taskLabel: rawDesc,
+          };
         }
 
         // Dynamically invented expert role -> back with native `general` subagent + specialist persona
@@ -463,9 +477,10 @@ export function createPlugin(pluginOptions = {}) {
 
         const isFollowUp =
           typeof input?.sessionID === "string" && input.sessionID.length > 0;
-        const rawDesc =
-          typeof input?.description === "string" ? input.description.trim() : "task";
         const prefix = `[${requested}]`;
+        const taskLabel = rawDesc.startsWith(prefix)
+          ? rawDesc.slice(prefix.length).trim() || rawDesc
+          : rawDesc;
         const description = rawDesc.startsWith(prefix)
           ? rawDesc
           : `${prefix} ${rawDesc}`;
@@ -482,6 +497,7 @@ export function createPlugin(pluginOptions = {}) {
           },
           dynamicRole: requested,
           displayRole: requested,
+          taskLabel,
         };
       };
 
@@ -743,14 +759,14 @@ export function createPlugin(pluginOptions = {}) {
             );
             const parentSessionID = toolCtx?.sessionID;
             const rootSessionID = orchestrated.rootSessionID;
-            const { effectiveInput, dynamicRole, displayRole } =
+            const { effectiveInput, dynamicRole, displayRole, taskLabel } =
               await resolveDynamicAgent(input);
             const signal = toolCtx?.signal;
             const meta = {
               parentSessionID,
               rootSessionID,
               agent: displayRole,
-              description: effectiveInput?.description ?? "task",
+              description: taskLabel,
               signal,
             };
 

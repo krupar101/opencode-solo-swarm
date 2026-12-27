@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.3 — 2026-12-27
+
+- Fixed duplicated `[role] [role]` prefix in `/soloswarm status`, wave skip/pause messages, and completion summaries (dynamic subagents still show `[role] <task>` in OpenCode's subagent picker while plugin status/report messages use the clean unprefixed task label).
+
 ## 1.2.2 — 2026-12-27
 
 - **Automatic orphan background-shell cleanup between workers (`reapOrphanShells: true` by default):**

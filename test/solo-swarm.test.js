@@ -476,8 +476,11 @@ test("/soloswarm launches native /goal, serializes dynamic specialists in FIFO o
     (err) => {
       assert.match(err.message, /ACTIVE/);
       assert.match(err.message, /Wave failure policy: fail-fast/);
-      assert.match(err.message, /Running on GPU: \[auth-refactorer\]/);
+      assert.match(err.message, /Running on GPU: \[auth-refactorer\] Refactor token flow \(/);
+      assert.doesNotMatch(err.message, /\[auth-refactorer\] \[auth-refactorer\]/);
       assert.match(err.message, /Queued subagents: 1/);
+      assert.match(err.message, /1\. \[qa-verifier\] Verify auth tests/);
+      assert.doesNotMatch(err.message, /\[qa-verifier\] \[qa-verifier\]/);
       return true;
     },
   );
