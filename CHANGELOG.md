@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1 — 2026-12-27
+
+- **Fixed `/soloswarm pause` mid-turn behavior:** Previously `/soloswarm pause` only paused OpenCode's outer `/goal` loop between turns, allowing an active Orchestrator turn to keep draining queued subagents or launch a new subagent right after the current worker finished. Now `/soloswarm pause` sets a plugin-level pause gate that:
+  1. Immediately cancels not-yet-started queued subagents for that session branch (while letting the active worker finish its edits cleanly).
+  2. Blocks any new mid-turn `subagent` launches and injects a `[SOLO-SWARM PAUSED]` system note so the Orchestrator wraps up cleanly.
+  3. Surfaces `PAUSED` state in `/soloswarm status` and clears cleanly on `/soloswarm resume`.
+- Added unit test coverage verifying active-worker completion, queued-worker cancellation, mid-turn dispatch blocking, context notice, and clean resume.
+
 ## 1.2.0 — 2026-12-27
 
 - Added **soft-failure detection** for `fail-fast` waves via a lightweight `SOLO_SWARM_STATUS: OK | FAILED <reason> | BLOCKED <reason>` report convention: when a child session exits cleanly at the session layer yet reports `FAILED` or `BLOCKED`, remaining queued specialists in that same parent wave are automatically skipped. Scans only visible assistant `text` blocks (ignoring `reasoning` blocks) and evaluates the final status line to prevent false positives.

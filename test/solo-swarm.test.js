@@ -648,3 +648,84 @@ test("command lifecycle (mode validation, on/off/pause/resume/clear/status trunc
     "dispose must complete immediately without hanging",
   );
 });
+
+test("/soloswarm pause lets active worker finish, cancels queued workers, blocks mid-turn dispatches, and resumes cleanly", async () => {
+  const host = createMockHost();
+  const dispose = await plugin.setup(host.ctx);
+
+  const cmd = host.commands.get("soloswarm");
+  await cmd.execute({ sessionID: "p_pause", prompt: { text: "Build all waves" } });
+
+  const subagent = host.tools.get("subagent");
+  const w1 = subagent.execute(
+    { agent: "wave1-worker", description: "Finish Wave 1", prompt: "Work 1" },
+    { sessionID: "p_pause" },
+  );
+  const w2 = subagent.execute(
+    { agent: "wave2-worker", description: "Start Wave 2", prompt: "Work 2" },
+    { sessionID: "p_pause" },
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(host.sessions.has("child_1"));
+  assert.equal(host.sessions.has("child_2"), false);
+
+  // User runs /soloswarm pause mid-wave:
+  // - queued w2 MUST be cancelled immediately
+  // - active w1 MUST NOT be interrupted
+  await cmd.execute({ sessionID: "p_pause", prompt: { text: "pause" } });
+  assert.deepEqual(host.interrupted, []);
+
+  await assert.rejects(
+    () => w2,
+    (err) => {
+      assert.match(err.message, /Paused queued specialist \[wave2-worker\]/);
+      return true;
+    },
+  );
+
+  // Status reports PAUSED and context hook injects pause notice
+  await assert.rejects(
+    () => cmd.execute({ sessionID: "p_pause", prompt: { text: "status" } }),
+    /PAUSED/,
+  );
+  const pausedCtx = {
+    sessionID: "p_pause",
+    system: [{ type: "text", text: "Base" }],
+    tools: { subagent: { description: "Run a subagent." } },
+  };
+  await host.hooks.get("context")(pausedCtx);
+  assert.ok(
+    pausedCtx.system.some((s) => s.text.includes("[SOLO-SWARM PAUSED:")),
+  );
+
+  // Active w1 finishes cleanly
+  host.finishChild("child_1", "succeeded", "Done.\nSOLO_SWARM_STATUS: OK");
+  const r1 = await w1;
+  assert.match(r1.content, /completed sequentially on GPU/);
+
+  // Attempting to launch another subagent mid-turn while paused is blocked immediately
+  await assert.rejects(
+    () =>
+      subagent.execute(
+        { agent: "sneaky-worker", description: "Should not run", prompt: "No" },
+        { sessionID: "p_pause" },
+      ),
+    /is paused by the user/,
+  );
+  assert.equal(host.sessions.has("child_2"), false);
+
+  // /soloswarm resume clears pause and allows new specialists cleanly
+  await cmd.execute({ sessionID: "p_pause", prompt: { text: "resume" } });
+  const w3 = subagent.execute(
+    { agent: "resumed-worker", description: "Continue Wave 2", prompt: "Go" },
+    { sessionID: "p_pause" },
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(host.sessions.has("child_2"));
+  host.finishChild("child_2", "succeeded", "Done.\nSOLO_SWARM_STATUS: OK");
+  const r3 = await w3;
+  assert.match(r3.content, /completed sequentially on GPU/);
+
+  await dispose();
+});

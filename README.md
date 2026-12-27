@@ -104,8 +104,8 @@ For large multi-wave projects (OpenCode's built-in `/goal` objective is capped a
 | `/soloswarm status` | Shows active status, wave failure policy, truncated objective, currently running GPU worker, and pending FIFO queue |
 | `/soloswarm mode fail-fast` | *(Default)* Skips remaining queued specialists in a wave if an earlier specialist fails or aborts |
 | `/soloswarm mode continue` | Continues running remaining queued specialists even if an earlier one fails (for independent tasks) |
-| `/soloswarm pause` | Pauses the active `/goal` loop |
-| `/soloswarm resume` | Re-enables orchestrator mode and resumes `/goal` (also grants a fresh 50-round allowance) |
+| `/soloswarm pause` | Pauses `/goal`, cancels not-yet-started queued workers, lets the active worker finish cleanly, and blocks new subagent launches (even mid-turn) until `/soloswarm resume` |
+| `/soloswarm resume` | Clears pause state, re-enables orchestrator mode, and resumes `/goal` (granting a fresh 50-round allowance) |
 | `/soloswarm on` | Enables dynamic specialist + FIFO queue mode without starting `/goal` |
 | `/soloswarm off` | Disables orchestrator mode for this session |
 | `/soloswarm clear` | Disables orchestrator mode and clears the active `/goal` |

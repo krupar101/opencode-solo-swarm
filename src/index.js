@@ -377,8 +377,15 @@ export function createPlugin(pluginOptions = {}) {
         const st = await getState(sessionID);
         const failureMode = normalizeFailureMode(st?.failureMode ?? baseFailureMode);
         const pending = queue.pending();
+        const modeLabel = !st?.enabled
+          ? "inactive"
+          : st?.paused
+            ? "PAUSED (active worker may finish; new & queued subagents blocked until /" +
+              commandName +
+              " resume)"
+            : "ACTIVE (dynamic specialists + sequential 1-GPU FIFO queue)";
         const lines = [
-          `Solo-Swarm (/${commandName}): ${st?.enabled ? "ACTIVE (dynamic specialists + sequential 1-GPU FIFO queue)" : "inactive"}`,
+          `Solo-Swarm (/${commandName}): ${modeLabel}`,
           `Wave failure policy: ${failureMode}${failureMode === "fail-fast" ? " (skips remaining queued tasks in wave on failure)" : " (continues queued tasks on failure)"}`,
         ];
         if (st?.objective) {
@@ -416,15 +423,23 @@ export function createPlugin(pluginOptions = {}) {
               return originalExecute(input, toolCtx);
             }
 
+            if (orchestrated.state?.paused) {
+              throw new Error(
+                `Solo-Swarm (/${commandName}) is paused by the user. Do not launch new subagents; summarize current progress and stop until /${commandName} resume.`,
+              );
+            }
+
             const failureMode = normalizeFailureMode(
               orchestrated.state?.failureMode ?? baseFailureMode,
             );
             const parentSessionID = toolCtx?.sessionID;
+            const rootSessionID = orchestrated.rootSessionID;
             const { effectiveInput, dynamicRole, displayRole } =
               await resolveDynamicAgent(input);
             const signal = toolCtx?.signal;
             const meta = {
               parentSessionID,
+              rootSessionID,
               agent: displayRole,
               description: effectiveInput?.description ?? "task",
               signal,
@@ -448,6 +463,14 @@ export function createPlugin(pluginOptions = {}) {
             try {
               if (signal?.aborted) {
                 throw new Error("Queued subagent cancelled before launch.");
+              }
+
+              // Re-check pause state right after waking from the FIFO queue
+              const latestRoot = await getState(rootSessionID);
+              if (latestRoot?.paused) {
+                throw new Error(
+                  `Solo-Swarm (/${commandName}) is paused by the user. Do not launch new subagents; summarize current progress and stop until /${commandName} resume.`,
+                );
               }
 
               const res = await originalExecute(effectiveInput, toolCtx);
@@ -591,6 +614,14 @@ export function createPlugin(pluginOptions = {}) {
           orchestratorMarker,
         );
 
+        if (st.paused) {
+          appendSystemBlock(
+            e.system,
+            `[SOLO-SWARM PAUSED: The user paused /${commandName}. Do NOT invoke the subagent tool. Briefly report current status/checkpoints and end your turn cleanly until /${commandName} resume.]`,
+            "[SOLO-SWARM PAUSED:",
+          );
+        }
+
         if (
           e.tools?.subagent &&
           typeof e.tools.subagent.description === "string"
@@ -641,6 +672,7 @@ export function createPlugin(pluginOptions = {}) {
               await setState(m.sessionID, {
                 ...(prev ?? {}),
                 enabled: true,
+                paused: false,
                 failureMode: prev?.failureMode ?? baseFailureMode,
                 updatedAt: Date.now(),
               });
@@ -652,22 +684,58 @@ export function createPlugin(pluginOptions = {}) {
               return;
             }
 
-            if (lower === "pause" || lower === "resume") {
-              if (lower === "resume") {
-                const prev = await getState(m.sessionID);
-                await setState(m.sessionID, {
-                  ...(prev ?? {}),
-                  enabled: true,
-                  failureMode: prev?.failureMode ?? baseFailureMode,
-                  updatedAt: Date.now(),
-                });
-              }
-              await ctx.session.command({
-                sessionID: m.sessionID,
-                name: "goal",
-                text: lower,
-                ...(m.delivery !== undefined ? { delivery: m.delivery } : {}),
+            if (lower === "pause") {
+              const prev = await getState(m.sessionID);
+              await setState(m.sessionID, {
+                ...(prev ?? {}),
+                enabled: true,
+                paused: true,
+                failureMode: prev?.failureMode ?? baseFailureMode,
+                updatedAt: Date.now(),
               });
+              // Cancel any queued (not-yet-started) subagents for this session branch;
+              // let the currently active worker finish its edits cleanly.
+              queue.failWaiters(
+                (meta) =>
+                  meta.rootSessionID === m.sessionID ||
+                  meta.parentSessionID === m.sessionID,
+                (meta) =>
+                  new Error(
+                    `Paused queued specialist [${meta.agent}] ("${meta.description}") because the user ran /${commandName} pause. Do not launch new subagents until /${commandName} resume.`,
+                  ),
+              );
+              try {
+                await ctx.session.command({
+                  sessionID: m.sessionID,
+                  name: "goal",
+                  text: "pause",
+                  ...(m.delivery !== undefined ? { delivery: m.delivery } : {}),
+                });
+              } catch {
+                // ignore if no /goal was active (e.g. /soloswarm on mode)
+              }
+              return;
+            }
+
+            if (lower === "resume") {
+              const prev = await getState(m.sessionID);
+              await setState(m.sessionID, {
+                ...(prev ?? {}),
+                enabled: true,
+                paused: false,
+                failureMode: prev?.failureMode ?? baseFailureMode,
+                updatedAt: Date.now(),
+              });
+              try {
+                await ctx.session.command({
+                  sessionID: m.sessionID,
+                  name: "goal",
+                  text: "resume",
+                  ...(m.delivery !== undefined ? { delivery: m.delivery } : {}),
+                });
+              } catch {
+                // ignore if no /goal was active
+              }
               return;
             }
 
@@ -690,6 +758,7 @@ export function createPlugin(pluginOptions = {}) {
             const prev = await getState(m.sessionID);
             await setState(m.sessionID, {
               enabled: true,
+              paused: false,
               objective: raw,
               failureMode: prev?.failureMode ?? baseFailureMode,
               updatedAt: Date.now(),
